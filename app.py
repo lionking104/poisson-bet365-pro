@@ -204,7 +204,7 @@ def match_team_name(target, pool):
 # 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (0 CREDITI API)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_daily_global_slate_v9(date_str):
+def get_daily_global_slate_v10(date_str):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={date_str}&limit=500"
     leagues_map = {}
     try:
@@ -262,77 +262,11 @@ def get_daily_global_slate_v9(date_str):
     return dict(sorted(leagues_map.items()))
 
 # ==============================================================================
-# 3. CATENA AUTOMATICA A 4 FONTI REALI PER ESTRARRE G, GF, GS
+# 3. ESTRAZIONE AUTOMATICA G, GF, GS SEPARATI CASA vs TRASFERTA
 # ==============================================================================
-def _parse_espn_standings_node(node, by_id, by_name):
-    if isinstance(node, dict):
-        if "entries" in node and isinstance(node["entries"], list):
-            for entry in node["entries"]:
-                team = entry.get("team", {})
-                tid = str(team.get("id", ""))
-                tname = team.get("displayName", "")
-                s = {st_item["name"]: st_item["value"] for st_item in entry.get("stats", [])}
-                gp = int(s.get("gamesPlayed", 0))
-                gf = int(s.get("pointsFor", 0))
-                ga = int(s.get("pointsAgainst", 0))
-                if gp > 0:
-                    rec = {"gp": gp, "gf": gf, "ga": ga, "source": "Classifica Reale ESPN"}
-                    if tid:
-                        by_id[tid] = rec
-                    if tname:
-                        by_name[tname] = rec
-        for v in node.values():
-            _parse_espn_standings_node(v, by_id, by_name)
-    elif isinstance(node, list):
-        for item in node:
-            _parse_espn_standings_node(item, by_id, by_name)
-
 @st.cache_data(ttl=21600, show_spinner=False)
-def get_espn_league_stats_auto(espn_slug):
-    by_id, by_name = {}, {}
-    if not espn_slug or espn_slug == "unknown":
-        return by_id, by_name
-    for endpoint in [
-        f"https://site.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings",
-        f"https://site.web.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings"
-    ]:
-        try:
-            r = requests.get(endpoint, timeout=10).json()
-            _parse_espn_standings_node(r, by_id, by_name)
-            if by_id or by_name:
-                return by_id, by_name
-        except Exception:
-            continue
-    return by_id, by_name
-
-@st.cache_data(ttl=21600, show_spinner=False)
-def get_tsdb_league_stats_auto(espn_slug):
-    """Fonte 2: Classifiche reali TheSportsDB (Sudafrica, Arabia, Brasile, Sudamerica, Europa, ecc.)."""
-    tsdb_id = SLUG_TO_TSDB.get(espn_slug)
-    if not tsdb_id:
-        return {}
-    out = {}
-    for season in ["2026-2027", "2025-2026", "2026"]:
-        url = f"https://www.thesportsdb.com/api/v1/json/3/lookuptable.php?l={tsdb_id}&s={season}"
-        try:
-            r = requests.get(url, timeout=10).json()
-            table = r.get("table") or []
-            for row in table:
-                tname = row.get("strTeam", "")
-                gp = int(row.get("intPlayed") or 0)
-                gf = int(row.get("intGoalsFor") or 0)
-                ga = int(row.get("intGoalsAgainst") or 0)
-                if tname and gp > 0:
-                    out[tname] = {"gp": gp, "gf": gf, "ga": ga, "source": f"Classifica Reale TheSportsDB ({season})"}
-            if out:
-                return out
-        except Exception:
-            continue
-    return out
-
-@st.cache_data(ttl=21600, show_spinner=False)
-def get_fd_raw_table(fd_code):
-    """Fonte 3: Archivio CSV Reale Football-Data.co.uk."""
+def get_fd_home_away_table(fd_code):
+    """Fonte 1: CSV Reale Football-Data (G, GF, GS separati Casa e Trasferta + 1°/2° Tempo)."""
     if not fd_code:
         return {}
     for season in ["2627", "2526"]:
@@ -342,27 +276,46 @@ def get_fd_raw_table(fd_code):
             if {"HomeTeam", "AwayTeam", "FTHG", "FTAG"}.issubset(df.columns):
                 df = df.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
                 if len(df) >= 10:
+                    has_ht = {"HTHG", "HTAG"}.issubset(df.columns)
+                    if has_ht:
+                        df = df.dropna(subset=["HTHG", "HTAG"])
+                        df["2HG"] = df["FTHG"] - df["HTHG"]
+                        df["2AG"] = df["FTAG"] - df["HTAG"]
+
                     out = {}
                     teams = set(df["HomeTeam"]).union(set(df["AwayTeam"]))
                     for t in teams:
                         h = df[df["HomeTeam"] == t]
                         a = df[df["AwayTeam"] == t]
-                        gp = len(h) + len(a)
-                        if gp > 0:
-                            out[t] = {
-                                "gp": gp,
-                                "gf": int(h["FTHG"].sum() + a["FTAG"].sum()),
-                                "ga": int(h["FTAG"].sum() + a["FTHG"].sum()),
-                                "source": "Archivio CSV Reale"
-                            }
+                        out[t] = {
+                            "home": {
+                                "gp": len(h),
+                                "gf": int(h["FTHG"].sum()),
+                                "ga": int(h["FTAG"].sum()),
+                                "gf_ht": int(h["HTHG"].sum()) if has_ht else None,
+                                "ga_ht": int(h["HTAG"].sum()) if has_ht else None,
+                                "gf_2h": int(h["2HG"].sum()) if has_ht else None,
+                                "ga_2h": int(h["2AG"].sum()) if has_ht else None,
+                            },
+                            "away": {
+                                "gp": len(a),
+                                "gf": int(a["FTAG"].sum()),
+                                "ga": int(a["FTHG"].sum()),
+                                "gf_ht": int(a["HTAG"].sum()) if has_ht else None,
+                                "ga_ht": int(a["HTHG"].sum()) if has_ht else None,
+                                "gf_2h": int(a["2AG"].sum()) if has_ht else None,
+                                "ga_2h": int(a["2HG"].sum()) if has_ht else None,
+                            },
+                            "source": "CSV Reale Casa/Trasferta"
+                        }
                     return out
         except Exception:
             continue
     return {}
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def get_espn_team_recent_stats(espn_slug, team_id):
-    """Fonte 4: Calcolo diretto dai risultati reali già giocati dalla squadra su ESPN."""
+def get_espn_team_home_away_stats(espn_slug, team_id):
+    """Fonte 2: Calendario risultati reali ESPN filtrato ESCLUSIVAMENTE per partite in Casa e Trasferta."""
     if not espn_slug or not team_id:
         return None
     for url in [
@@ -371,27 +324,143 @@ def get_espn_team_recent_stats(espn_slug, team_id):
     ]:
         try:
             r = requests.get(url, timeout=10).json()
-            gp, gf, ga = 0, 0, 0
+            h_gp, h_gf, h_ga = 0, 0, 0
+            a_gp, a_gf, a_ga = 0, 0, 0
+
             for ev in r.get("events", []):
+                # Considera solo partite dello stesso campionato/lega se possibile
+                ev_slug = ev.get("league", {}).get("slug", "")
+                if ev_slug and espn_slug != "unknown" and normalize_espn_slug(ev_slug) != espn_slug:
+                    continue
+
                 comp = ev.get("competitions", [{}])[0]
                 state = comp.get("status", {}).get("type", {}).get("state", "")
-                if state == "post":
-                    for c in comp.get("competitors", []):
-                        score_obj = c.get("score")
-                        score_val = score_obj.get("value") if isinstance(score_obj, dict) else score_obj
-                        if score_val is None:
-                            continue
-                        goals = int(float(score_val))
-                        if str(c.get("team", {}).get("id", "")) == str(team_id):
-                            gf += goals
-                            gp += 1
-                        else:
-                            ga += goals
-            if gp > 0:
-                return {"gp": gp, "gf": gf, "ga": ga, "source": "Storico Match Giocati Reali"}
+                if state != "post":
+                    continue
+
+                competitors = comp.get("competitors", [])
+                if len(competitors) != 2:
+                    continue
+
+                me = next((c for c in competitors if str(c.get("team", {}).get("id", "")) == str(team_id)), None)
+                opp = next((c for c in competitors if str(c.get("team", {}).get("id", "")) != str(team_id)), None)
+                if not me or not opp:
+                    continue
+
+                sc_me = me.get("score", {}).get("value") if isinstance(me.get("score"), dict) else me.get("score")
+                sc_opp = opp.get("score", {}).get("value") if isinstance(opp.get("score"), dict) else opp.get("score")
+                if sc_me is None or sc_opp is None:
+                    continue
+
+                g_for = int(float(sc_me))
+                g_ag = int(float(sc_opp))
+                if me.get("homeAway") == "home":
+                    h_gp += 1
+                    h_gf += g_for
+                    h_ga += g_ag
+                elif me.get("homeAway") == "away":
+                    a_gp += 1
+                    a_gf += g_for
+                    a_ga += g_ag
+
+            if h_gp > 0 or a_gp > 0:
+                return {
+                    "home": {"gp": h_gp, "gf": h_gf, "ga": h_ga},
+                    "away": {"gp": a_gp, "gf": a_gf, "ga": a_ga},
+                    "source": "Storico Match Reali Casa/Trasferta"
+                }
         except Exception:
             continue
     return None
+
+def _parse_espn_standings_home_away(node, by_id, by_name):
+    if isinstance(node, dict):
+        if "entries" in node and isinstance(node["entries"], list):
+            for entry in node["entries"]:
+                team = entry.get("team", {})
+                tid = str(team.get("id", ""))
+                tname = team.get("displayName", "")
+                s = {st_item["name"]: st_item["value"] for st_item in entry.get("stats", [])}
+
+                # Statistiche Casa e Trasferta specifiche su ESPN standings
+                h_gp = int(s.get("homeGamesPlayed") or 0)
+                h_gf = int(s.get("homePointsFor") or 0)
+                h_ga = int(s.get("homePointsAgainst") or 0)
+
+                a_gp = int(s.get("awayGamesPlayed") or 0)
+                a_gf = int(s.get("awayPointsFor") or 0)
+                a_ga = int(s.get("awayPointsAgainst") or 0)
+
+                if h_gp > 0 and a_gp > 0:
+                    rec = {
+                        "home": {"gp": h_gp, "gf": h_gf, "ga": h_ga},
+                        "away": {"gp": a_gp, "gf": a_gf, "ga": a_ga},
+                        "source": "Classifica Reale ESPN Casa/Trasferta"
+                    }
+                    if tid:
+                        by_id[tid] = rec
+                    if tname:
+                        by_name[tname] = rec
+        for v in node.values():
+            _parse_espn_standings_home_away(v, by_id, by_name)
+    elif isinstance(node, list):
+        for item in node:
+            _parse_espn_standings_home_away(item, by_id, by_name)
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_espn_standings_ha(espn_slug):
+    """Fonte 3: Classifica ESPN con split specifico Casa (homeGamesPlayed) e Trasferta (awayGamesPlayed)."""
+    by_id, by_name = {}, {}
+    if not espn_slug or espn_slug == "unknown":
+        return by_id, by_name
+    for endpoint in [
+        f"https://site.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings",
+        f"https://site.web.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings"
+    ]:
+        try:
+            r = requests.get(endpoint, timeout=10).json()
+            _parse_espn_standings_home_away(r, by_id, by_name)
+            if by_id or by_name:
+                return by_id, by_name
+        except Exception:
+            continue
+    return by_id, by_name
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_tsdb_league_events_ha(espn_slug):
+    """Fonte 4: Calcola G, GF, GS Casa e Trasferta dalle partite reali della stagione su TheSportsDB."""
+    tsdb_id = SLUG_TO_TSDB.get(espn_slug)
+    if not tsdb_id:
+        return {}
+    out = {}
+    for season in ["2026-2027", "2025-2026", "2026"]:
+        url = f"https://www.thesportsdb.com/api/v1/json/3/eventsseason.php?id={tsdb_id}&s={season}"
+        try:
+            r = requests.get(url, timeout=12).json()
+            events = r.get("events") or []
+            for ev in events:
+                hs = ev.get("intHomeScore")
+                aws = ev.get("intAwayScore")
+                ht = ev.get("strHomeTeam")
+                at = ev.get("strAwayTeam")
+                if hs is None or aws is None or hs == "" or aws == "" or not ht or not at:
+                    continue
+                hg, ag = int(hs), int(aws)
+                if ht not in out:
+                    out[ht] = {"home": {"gp": 0, "gf": 0, "ga": 0}, "away": {"gp": 0, "gf": 0, "ga": 0}, "source": f"Match Reali Casa/Trasferta ({season})"}
+                if at not in out:
+                    out[at] = {"home": {"gp": 0, "gf": 0, "ga": 0}, "away": {"gp": 0, "gf": 0, "ga": 0}, "source": f"Match Reali Casa/Trasferta ({season})"}
+                out[ht]["home"]["gp"] += 1
+                out[ht]["home"]["gf"] += hg
+                out[ht]["home"]["ga"] += ag
+                out[at]["away"]["gp"] += 1
+                out[at]["away"]["gf"] += ag
+                out[at]["away"]["ga"] += hg
+            if out:
+                return out
+        except Exception:
+            continue
+    return out
 
 # ==============================================================================
 # 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & QUOTE REALI BET365)
@@ -679,9 +748,9 @@ def render_excel_table(markets_dict, keys_labels, b365_odds, b365_prefix="", tol
     st.markdown(table_html, unsafe_allow_html=True)
 
 # ==============================================================================
-# 6. INTERFACCIA UTENTE (100% AUTOMATICA DA STATISTICHE REALI + BET365)
+# 6. INTERFACCIA UTENTE (100% RENDIMENTO SOLO CASA vs SOLO TRASFERTA)
 # ==============================================================================
-st.title("⚽ Calcolatore Quote Teoriche (Poisson v6) — Automatico & Bet365")
+st.title("⚽ Calcolatore Quote Teoriche (Poisson v6) — Casa vs Trasferta Reali")
 
 with st.sidebar:
     st.header("⚙️ Impostazioni & Palinsesto")
@@ -691,7 +760,7 @@ with st.sidebar:
     sel_date = st.date_input("📅 Data Palinsesto", value=datetime.now(timezone.utc).date())
     date_str = sel_date.strftime("%Y%m%d")
 
-    slate = get_daily_global_slate_v9(date_str)
+    slate = get_daily_global_slate_v10(date_str)
     if slate:
         selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
@@ -732,10 +801,9 @@ else:
     fixtures = league_data["matches"]
     fd_code = ESPN_TO_FD.get(slug)
 
-    # Carica tutte le fonti reali disponibili per questo campionato
-    espn_by_id, espn_by_name = get_espn_league_stats_auto(slug)
-    tsdb_table = get_tsdb_league_stats_auto(slug)
-    fd_table = get_fd_raw_table(fd_code)
+    fd_ha_table = get_fd_home_away_table(fd_code)
+    espn_ha_by_id, espn_ha_by_name = get_espn_standings_ha(slug)
+    tsdb_ha_table = get_tsdb_league_events_ha(slug)
 
     bet365_fixtures = []
     markets_meta = {}
@@ -755,33 +823,37 @@ else:
         elif fetch_b365:
             st.sidebar.error("Inserisci prima la Chiave API OddsPapi!")
 
-    st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — Poisson v6 da Dati Reali")
+    st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — Solo Rendimento Casa vs Trasferta")
 
-    def resolve_team_stats(team_name, team_id):
-        if team_id and team_id in espn_by_id:
-            return espn_by_id[team_id]
-        if espn_by_name:
-            m = match_team_name(team_name, espn_by_name.keys())
+    def resolve_ha_record(team_name, team_id):
+        # 1. CSV Reale Football-Data (ha già lo split Casa / Trasferta + 1°/2° Tempo)
+        if fd_ha_table:
+            m = match_team_name(team_name, fd_ha_table.keys())
             if m:
-                return espn_by_name[m]
-        if tsdb_table:
-            m = match_team_name(team_name, tsdb_table.keys())
+                return fd_ha_table[m]
+        # 2. Classifica Reale ESPN con split specifico Casa/Trasferta
+        if team_id and team_id in espn_ha_by_id:
+            return espn_ha_by_id[team_id]
+        if espn_ha_by_name:
+            m = match_team_name(team_name, espn_ha_by_name.keys())
             if m:
-                return tsdb_table[m]
-        if fd_table:
-            m = match_team_name(team_name, fd_table.keys())
-            if m:
-                return fd_table[m]
-        sched = get_espn_team_recent_stats(slug, team_id)
+                return espn_ha_by_name[m]
+        # 3. Match reali giocati dalla squadra su ESPN filtrati Casa/Trasferta
+        sched = get_espn_team_home_away_stats(slug, team_id)
         if sched:
             return sched
+        # 4. Match reali della stagione su TheSportsDB filtrati Casa/Trasferta
+        if tsdb_ha_table:
+            m = match_team_name(team_name, tsdb_ha_table.keys())
+            if m:
+                return tsdb_ha_table[m]
         return None
 
     shown_count = 0
     for fx in fixtures:
         h_name, a_name = fx["home"], fx["away"]
-        h_stats = resolve_team_stats(h_name, fx.get("home_id"))
-        a_stats = resolve_team_stats(a_name, fx.get("away_id"))
+        h_rec = resolve_ha_record(h_name, fx.get("home_id"))
+        a_rec = resolve_ha_record(a_name, fx.get("away_id"))
 
         matched_b365_odds = {}
         if bet365_fixtures:
@@ -799,19 +871,36 @@ else:
                     matched_b365_odds = extract_bet365_fixture_odds(bfx, markets_meta)
                     break
 
-        if not h_stats or not a_stats:
-            st.warning(f"⚠️ **{h_name} vs {a_name}**: statistiche stagionali non ancora pubblicate per questo torneo.")
+        if not h_rec or not a_rec:
+            st.warning(f"⚠️ **{h_name} vs {a_name}**: statistiche Casa/Trasferta non disponibili per questo torneo.")
             continue
 
-        h_gp, h_gf, h_ga = h_stats["gp"], h_stats["gf"], h_stats["ga"]
-        a_gp, a_gf, a_ga = a_stats["gp"], a_stats["gf"], a_stats["ga"]
+        # Estrae ESCLUSIVAMENTE le partite in Casa per la squadra di casa e Trasferta per l'ospite
+        h_home = h_rec["home"]
+        a_away = a_rec["away"]
 
-        # Formula ESATTA del tuo Excel v6: ((GF Casa/G) + (GS Trasf/G)) / 2
+        if h_home["gp"] == 0 or a_away["gp"] == 0:
+            st.warning(f"⚠️ **{h_name} vs {a_name}**: partite giocate in casa ({h_home['gp']}) o trasferta ({a_away['gp']}) pari a 0.")
+            continue
+
+        h_gp, h_gf, h_ga = h_home["gp"], h_home["gf"], h_home["ga"]
+        a_gp, a_gf, a_ga = a_away["gp"], a_away["gf"], a_away["ga"]
+
+        # Formula ESATTA del tuo Excel v6 applicata ai dati Casa vs Trasferta:
+        # Lambda Casa = ((GF Casa / G Casa) + (GS Trasf / G Trasf)) / 2
+        # Lambda Trasf = ((GF Trasf / G Trasf) + (GS Casa / G Casa)) / 2
         lam_h_ft = ((h_gf / h_gp) + (a_ga / a_gp)) / 2.0
         lam_a_ft = ((a_gf / a_gp) + (h_ga / h_gp)) / 2.0
 
-        lam_h_ht, lam_a_ht = lam_h_ft * 0.44, lam_a_ft * 0.44
-        lam_h_2h, lam_a_2h = lam_h_ft * 0.56, lam_a_ft * 0.56
+        # 1° Tempo e 2° Tempo (reali dal CSV se presenti, altrimenti 44% / 56%)
+        if h_home.get("gf_ht") is not None and a_away.get("gf_ht") is not None:
+            lam_h_ht = ((h_home["gf_ht"] / h_gp) + (a_away["ga_ht"] / a_gp)) / 2.0
+            lam_a_ht = ((a_away["gf_ht"] / a_gp) + (h_home["ga_ht"] / h_gp)) / 2.0
+            lam_h_2h = ((h_home["gf_2h"] / h_gp) + (a_away["ga_2h"] / a_gp)) / 2.0
+            lam_a_2h = ((a_away["gf_2h"] / a_gp) + (h_home["ga_2h"] / h_gp)) / 2.0
+        else:
+            lam_h_ht, lam_a_ht = lam_h_ft * 0.44, lam_a_ft * 0.44
+            lam_h_2h, lam_a_2h = lam_h_ft * 0.56, lam_a_ft * 0.56
 
         m_ft = calc_excel_v6_poisson(lam_h_ft, lam_a_ft)
         m_ht = calc_excel_v6_poisson(lam_h_ht, lam_a_ht)
@@ -842,9 +931,9 @@ else:
         with st.expander(f"🕒 {fx['time']} UTC | **{h_name} vs {a_name}** — Lambda: {m_ft['lam_h']} vs {m_ft['lam_a']}{badge_hdr}", expanded=True):
             st.markdown(
                 f'<div class="stats-pill">'
-                f'📊 <strong>Dati Reali Estratti ({h_stats["source"]}):</strong><br>'
-                f'🏠 <strong>{h_name}:</strong> {h_gp} G • {h_gf} GF ({h_gf/h_gp:.2f}/p) • {h_ga} GS ({h_ga/h_gp:.2f}/p)<br>'
-                f'✈️ <strong>{a_name}:</strong> {a_gp} G • {a_gf} GF ({a_gf/a_gp:.2f}/p) • {a_ga} GS ({a_ga/a_gp:.2f}/p)<br>'
+                f'📊 <strong>Dati Reali Estratti ({h_rec["source"]}):</strong><br>'
+                f'🏠 <strong>{h_name} (SOLO CASA):</strong> {h_gp} G • {h_gf} GF ({h_gf/h_gp:.2f}/p) • {h_ga} GS ({h_ga/h_gp:.2f}/p)<br>'
+                f'✈️ <strong>{a_name} (SOLO TRASFERTA):</strong> {a_gp} G • {a_gf} GF ({a_gf/a_gp:.2f}/p) • {a_ga} GS ({a_ga/a_gp:.2f}/p)<br>'
                 f'📐 <strong>Lambda Casa:</strong> <code>{m_ft["lam_h"]}</code> • '
                 f'<strong>Lambda Trasferta:</strong> <code>{m_ft["lam_a"]}</code> • '
                 f'<strong>Lambda Totale:</strong> <code>{m_ft["lam_tot"]}</code> • '
