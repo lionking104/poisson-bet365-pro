@@ -12,8 +12,7 @@ st.set_page_config(page_title="Poisson Bet365 Scanner PRO", page_icon="⚽", lay
 # ==============================================================================
 # STILE CSS PERSONALIZZATO (TABELLE CON RIGHE ALTERNATE COLORATE)
 # ==============================================================================
-st.markdown("""
-<style>
+st.markdown("""<style>
 .zebra-table {
     width: 100%;
     border-collapse: collapse;
@@ -73,8 +72,7 @@ st.markdown("""
     border-radius: 12px;
     font-size: 12px;
 }
-</style>
-""", unsafe_allow_html=True)
+</style>""", unsafe_allow_html=True)
 
 # ==============================================================================
 # 1. MAPPATURA CSV REALI CASA/TRASFERTA & 1°/2° TEMPO (FOOTBALL-DATA.CO.UK)
@@ -94,7 +92,7 @@ ESPN_TO_FD = {
 # 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (0 CREDITI API)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_daily_global_slate_v3(date_str):
+def get_daily_global_slate_v4(date_str):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={date_str}&limit=500"
     leagues_map = {}
     try:
@@ -114,9 +112,17 @@ def get_daily_global_slate_v3(date_str):
                 continue
 
             comp = ev["competitions"][0]
-            uid = ev.get("uid", "") or comp.get("uid", "")
-            m_lid = re.search(r"~l:(\d+)", uid)
-            lid = m_lid.group(1) if m_lid else ""
+            # Ricerca robusta dell'ID campionato in tutte le chiavi dell'evento ESPN
+            lid = ""
+            for candidate in [ev.get("leagueId"), comp.get("leagueId")]:
+                if candidate:
+                    lid = str(candidate)
+                    break
+            if not lid:
+                uid_blob = f"{ev.get('uid', '')} {comp.get('uid', '')}"
+                m_lid = re.search(r"l:(\d+)", uid_blob)
+                if m_lid:
+                    lid = m_lid.group(1)
 
             if lid in id_to_league:
                 slug = id_to_league[lid]["slug"]
@@ -124,9 +130,9 @@ def get_daily_global_slate_v3(date_str):
             else:
                 ev_lg = (ev.get("leagues") or [{}])[0] if isinstance(ev.get("leagues"), list) else ev.get("league", {})
                 slug = ev_lg.get("slug", "unknown")
-                league_name = ev_lg.get("name", slug)
+                league_name = ev_lg.get("name", "") or ev.get("season", {}).get("slug", "") or "Altri Campionati"
 
-            label = f"{league_name} ({slug})" if slug != "unknown" else league_name
+            label = f"{league_name} ({slug})" if slug and slug != "unknown" else league_name
 
             home = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "home")
             away = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "away")
@@ -440,20 +446,8 @@ def match_team_name(target, pool):
     return lower_map[matches[0]] if matches else None
 
 def render_zebra_table(markets_dict, keys_labels, b365_odds, b365_prefix="", vig_pct=5.5, tol_pct=6.0):
-    """Genera una tabella HTML con righe alternate colorate e badge allineamento quote."""
-    html = f"""
-    <table class="zebra-table">
-      <thead>
-        <tr>
-          <th>Mercato</th>
-          <th class="num-col">Quota Reale (Fair 100%)</th>
-          <th class="num-col">Quota Allibrata (+{vig_pct}%)</th>
-          <th class="num-col">Bet365 Reale</th>
-          <th class="num-col">Confronto / Scostamento</th>
-        </tr>
-      </thead>
-      <tbody>
-    """
+    """Genera una tabella HTML con righe alternate colorate (senza indentazione per evitare blocchi codice Markdown)."""
+    rows_html = []
     for key, label in keys_labels:
         fair_q, book_q = markets_dict[key]
         b365_q = b365_odds.get(f"{b365_prefix}{key}") if b365_odds else None
@@ -470,17 +464,27 @@ def render_zebra_table(markets_dict, keys_labels, b365_odds, b365_prefix="", vig
             b365_str = "—"
             badge = '<span class="badge-diff">—</span>'
 
-        html += f"""
-        <tr>
-          <td><strong>{label}</strong></td>
-          <td class="num-col">{fair_q:.2f}</td>
-          <td class="num-col">{book_q:.2f}</td>
-          <td class="num-col">{b365_str}</td>
-          <td class="num-col">{badge}</td>
-        </tr>
-        """
-    html += "</tbody></table>"
-    st.markdown(html, unsafe_allow_html=True)
+        rows_html.append(
+            f'<tr><td><strong>{label}</strong></td>'
+            f'<td class="num-col">{fair_q:.2f}</td>'
+            f'<td class="num-col">{book_q:.2f}</td>'
+            f'<td class="num-col">{b365_str}</td>'
+            f'<td class="num-col">{badge}</td></tr>'
+        )
+
+    table_html = (
+        '<table class="zebra-table">'
+        '<thead><tr>'
+        '<th>Mercato</th>'
+        '<th class="num-col">Quota Reale (Fair 100%)</th>'
+        f'<th class="num-col">Quota Allibrata (+{vig_pct}%)</th>'
+        '<th class="num-col">Bet365 Reale</th>'
+        '<th class="num-col">Confronto / Scostamento</th>'
+        '</tr></thead>'
+        f'<tbody>{"".join(rows_html)}</tbody>'
+        '</table>'
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
 
 # ==============================================================================
 # 6. INTERFACCIA UTENTE (PALINSESTO MONDIALE + FILTRO QUOTE SIMILI)
@@ -495,7 +499,7 @@ with st.sidebar:
     sel_date = st.date_input("📅 Data Palinsesto", value=datetime.now(timezone.utc).date())
     date_str = sel_date.strftime("%Y%m%d")
 
-    slate = get_daily_global_slate_v3(date_str)
+    slate = get_daily_global_slate_v4(date_str)
     if slate:
         selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
@@ -606,7 +610,6 @@ else:
         m_ht = calc_poisson_markets(lam_h_ht, lam_a_ht, vig_pct)
         m_2h = calc_poisson_markets(lam_h_2h, lam_a_2h, vig_pct)
 
-        # Verifica quali mercati hanno quote simili (entro tol_pct %)
         similar_markets = []
         if matched_b365_odds:
             check_keys = [
