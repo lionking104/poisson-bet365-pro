@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 st.set_page_config(page_title="Poisson Bet365 Scanner PRO", page_icon="⚽", layout="wide")
 
 # ==============================================================================
-# STILE CSS PERSONALIZZATO (TABELLE CON RIGHE ALTERNATE COLORATE)
+# STILE CSS (TABELLE PULITE CON RIGHE ALTERNATE COLORATE)
 # ==============================================================================
 st.markdown("""<style>
 .zebra-table {
@@ -18,7 +18,7 @@ st.markdown("""<style>
     border-collapse: collapse;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     font-size: 14px;
-    margin-bottom: 12px;
+    margin-bottom: 14px;
     border-radius: 8px;
     overflow: hidden;
     box-shadow: 0 1px 3px rgba(0,0,0,0.08);
@@ -66,7 +66,7 @@ st.markdown("""<style>
     font-size: 12px;
 }
 .badge-diff {
-    background-color: #f1f5f9;
+    background-color: #e2e8f0;
     color: #475569;
     padding: 3px 8px;
     border-radius: 12px;
@@ -75,7 +75,7 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 # ==============================================================================
-# 1. MAPPATURA CSV REALI CASA/TRASFERTA & 1°/2° TEMPO (FOOTBALL-DATA.CO.UK)
+# 1. MAPPATURA CSV REALI & SLUG ESPN (INCLUSE LEGHE EXTRA-EUROPEE)
 # ==============================================================================
 ESPN_TO_FD = {
     "ita.1": "I1", "ita.2": "I2",
@@ -88,11 +88,31 @@ ESPN_TO_FD = {
     "sco.1": "SC0", "sco.2": "SC1", "sco.3": "SC2", "sco.4": "SC3",
 }
 
+SLUG_ALIASES = {
+    "saudi-pro-league": "sau.1",
+    "italian-serie-a": "ita.1",
+    "italian-serie-b": "ita.2",
+    "english-premier-league": "eng.1",
+    "english-league-championship": "eng.2",
+    "spanish-laliga": "esp.1",
+    "german-bundesliga": "ger.1",
+    "french-ligue-1": "fra.1",
+    "dutch-eredivisie": "ned.1",
+    "portuguese-liga": "por.1",
+    "turkish-super-lig": "tur.1",
+}
+
+def normalize_espn_slug(raw_slug):
+    if not raw_slug or raw_slug == "unknown":
+        return None
+    clean = re.sub(r"^\d{4}-\d{2}-", "", raw_slug.lower()).strip()
+    return SLUG_ALIASES.get(clean, clean)
+
 # ==============================================================================
 # 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (0 CREDITI API)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_daily_global_slate_v4(date_str):
+def get_daily_global_slate_v5(date_str):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={date_str}&limit=500"
     leagues_map = {}
     try:
@@ -107,12 +127,10 @@ def get_daily_global_slate_v4(date_str):
                 }
 
         for ev in r.get("events", []):
-            status = ev.get("status", {}).get("type", {}).get("state", "")
-            if status != "pre":
+            if ev.get("status", {}).get("type", {}).get("state", "") != "pre":
                 continue
 
             comp = ev["competitions"][0]
-            # Ricerca robusta dell'ID campionato in tutte le chiavi dell'evento ESPN
             lid = ""
             for candidate in [ev.get("leagueId"), comp.get("leagueId")]:
                 if candidate:
@@ -132,14 +150,15 @@ def get_daily_global_slate_v4(date_str):
                 slug = ev_lg.get("slug", "unknown")
                 league_name = ev_lg.get("name", "") or ev.get("season", {}).get("slug", "") or "Altri Campionati"
 
-            label = f"{league_name} ({slug})" if slug and slug != "unknown" else league_name
+            norm_slug = normalize_espn_slug(slug) or slug
+            label = f"{league_name} ({norm_slug})" if norm_slug and norm_slug != "unknown" else league_name
 
             home = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "home")
             away = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "away")
             kickoff = ev["date"][11:16]
 
             if label not in leagues_map:
-                leagues_map[label] = {"slug": slug, "league_name": league_name, "matches": []}
+                leagues_map[label] = {"slug": norm_slug, "league_name": league_name, "matches": []}
             leagues_map[label]["matches"].append({
                 "time": kickoff,
                 "home": home,
@@ -150,7 +169,7 @@ def get_daily_global_slate_v4(date_str):
     return dict(sorted(leagues_map.items()))
 
 # ==============================================================================
-# 3. STATISTICHE REALI (CSV CASA/TRASFERTA/HT/2H + FALLBACK CLASSIFICA ESPN)
+# 3. STATISTICHE REALI (CSV CASA/TRASFERTA/HT/2H + CLASSIFICA ESPN)
 # ==============================================================================
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_football_data_stats(fd_code):
@@ -219,7 +238,7 @@ def get_espn_standings(espn_slug):
     return standings
 
 # ==============================================================================
-# 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & QUOTE BET365)
+# 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & ESTRAZIONE ESATTA)
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_oddspapi_tournaments(api_key):
@@ -292,17 +311,23 @@ def fetch_oddspapi_bet365(api_key, tournament_id):
         return None, str(e)
 
 def extract_bet365_fixture_odds(fixture_obj, markets_meta):
+    """Mappa i nomi reali di Bet365 su OddsPapi (es. '1X2 Full Time', 'Over Under Full Time [Over 2.5]')."""
     extracted = {}
     b365 = fixture_obj.get("bookmakerOdds", {}).get("bet365", {})
     markets = b365.get("markets", {})
+
+    # Parole che identificano mercati secondari (da NON confondere coi gol/esito finale)
+    exclude_words = ["corner", "card", "booking", "shot", "foul", "offside", "throw", "penalty", "goalscorer", "player", "exact", "correct", "handicap", "asian", "double chance", "draw no bet"]
 
     for mid, mdata in markets.items():
         if not mdata.get("marketActive", True):
             continue
         meta = markets_meta.get(str(mid), {})
-        mname = meta.get("name", "").lower()
-        hcap = str(meta.get("handicap", ""))
-        period = str(meta.get("period", "")).lower()
+        mname = meta.get("name", "").lower().strip()
+        hcap = str(meta.get("handicap") or "")
+        period = str(meta.get("period") or "").lower()
+
+        is_excluded = any(w in mname for w in exclude_words)
 
         for oid, odata in mdata.get("outcomes", {}).items():
             players = odata.get("players", {})
@@ -313,47 +338,62 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
             if not price:
                 continue
 
+            val = round(float(price), 2)
             ometa = meta.get("outcomes", {}).get(str(oid), {})
-            oname = ometa.get("outcomeName", "").lower()
+            oname = ometa.get("outcomeName", "").lower().strip()
             ohcap = str(ometa.get("handicap") or hcap)
 
             raw_key = f"{meta.get('name', mid)} [{ometa.get('outcomeName', oid)} {ohcap}]".strip()
-            extracted[raw_key] = round(float(price), 2)
+            extracted[raw_key] = val
 
-            if str(mid) == "101" or ("1x2" in mname and "1st" not in mname and "half" not in mname and "2nd" not in mname):
-                if str(oid) == "101" or oname in ["1", "home"]:
-                    extracted["1"] = round(float(price), 2)
-                elif str(oid) == "102" or oname in ["x", "draw"]:
-                    extracted["X"] = round(float(price), 2)
-                elif str(oid) == "103" or oname in ["2", "away"]:
-                    extracted["2"] = round(float(price), 2)
+            if is_excluded:
+                continue
 
-            if "both teams to score" in mname or "btts" in mname:
-                if "1st" in mname or "1st" in period:
-                    if "yes" in oname: extracted["HT_GG"] = round(float(price), 2)
-                    elif "no" in oname: extracted["HT_NG"] = round(float(price), 2)
-                elif "2nd" in mname or "2nd" in period:
-                    if "yes" in oname: extracted["2H_GG"] = round(float(price), 2)
-                    elif "no" in oname: extracted["2H_NG"] = round(float(price), 2)
-                else:
-                    if "yes" in oname: extracted["GG"] = round(float(price), 2)
-                    elif "no" in oname: extracted["NG"] = round(float(price), 2)
+            # Determina il periodo: Full Time, First Half (HT) o Second Half (2H)
+            if "first half" in mname or "1st half" in mname or "first half" in period:
+                prefix = "HT_"
+            elif "second half" in mname or "2nd half" in mname or "second half" in period:
+                prefix = "2H_"
+            elif "full time" in mname or "regular time" in mname or period in ["", "fulltime", "full time", "regular time"]:
+                prefix = ""
+            else:
+                continue
 
-            if ("total" in mname or "over/under" in mname) and "team" not in mname and "home" not in mname and "away" not in mname:
-                prefix = "HT_" if ("1st" in mname or "1st" in period) else ("2H_" if ("2nd" in mname or "2nd" in period) else "")
+            # 1. Esito Finale / 1°T / 2°T ("1X2 Full Time", "1X2 First Half", "1X2 Second Half")
+            if mname.startswith("1x2") or mname in ["match result full time", "full time result"]:
+                if oname in ["1", "home"] or oname.startswith("1 "):
+                    extracted[f"{prefix}1"] = val
+                elif oname in ["x", "draw"] or oname.startswith("x "):
+                    extracted[f"{prefix}X"] = val
+                elif oname in ["2", "away"] or oname.startswith("2 "):
+                    extracted[f"{prefix}2"] = val
+
+            # 2. Goal / NoGoal ("Both Teams To Score Full Time", "Both Teams To Score First Half", ecc.)
+            elif "both teams to score" in mname or "btts" in mname:
+                if "yes" in oname:
+                    extracted[f"{prefix}GG"] = val
+                elif "no" in oname:
+                    extracted[f"{prefix}NG"] = val
+
+            # 3. Over / Under Squadra ("Home Team Over Under ...", "Away Team Over Under ...")
+            elif ("home team" in mname or "team 1" in mname) and ("over under" in mname or "over/under" in mname or "total" in mname):
+                if "0.5" in oname or "0.5" in ohcap:
+                    if "over" in oname: extracted[f"{prefix}SEGNA_H_SI"] = val
+                    elif "under" in oname: extracted[f"{prefix}SEGNA_H_NO"] = val
+            elif ("away team" in mname or "team 2" in mname) and ("over under" in mname or "over/under" in mname or "total" in mname):
+                if "0.5" in oname or "0.5" in ohcap:
+                    if "over" in oname: extracted[f"{prefix}SEGNA_A_SI"] = val
+                    elif "under" in oname: extracted[f"{prefix}SEGNA_A_NO"] = val
+
+            # 4. Over / Under Partita ("Over Under Full Time [Over 2.5]", "Over Under First Half [Over 1.5]", ecc.)
+            elif ("over under" in mname or "over/under" in mname or mname.startswith("total goals")) and "team" not in mname:
+                combo_text = f"{oname} {ohcap}"
                 for line in ["0.5", "1.5", "2.5", "3.5"]:
-                    if line in ohcap or line in oname:
+                    if line in combo_text:
                         if "over" in oname:
-                            extracted[f"{prefix}O{line}"] = round(float(price), 2)
+                            extracted[f"{prefix}O{line}"] = val
                         elif "under" in oname:
-                            extracted[f"{prefix}U{line}"] = round(float(price), 2)
-
-            if ("home" in mname or "team 1" in mname) and ("total" in mname or "over/under" in mname) and ("0.5" in ohcap or "0.5" in oname):
-                if "over" in oname: extracted["SEGNA_H_SI"] = round(float(price), 2)
-                elif "under" in oname: extracted["SEGNA_H_NO"] = round(float(price), 2)
-            if ("away" in mname or "team 2" in mname) and ("total" in mname or "over/under" in mname) and ("0.5" in ohcap or "0.5" in oname):
-                if "over" in oname: extracted["SEGNA_A_SI"] = round(float(price), 2)
-                elif "under" in oname: extracted["SEGNA_A_NO"] = round(float(price), 2)
+                            extracted[f"{prefix}U{line}"] = val
 
     return extracted
 
@@ -446,7 +486,6 @@ def match_team_name(target, pool):
     return lower_map[matches[0]] if matches else None
 
 def render_zebra_table(markets_dict, keys_labels, b365_odds, b365_prefix="", vig_pct=5.5, tol_pct=6.0):
-    """Genera una tabella HTML con righe alternate colorate (senza indentazione per evitare blocchi codice Markdown)."""
     rows_html = []
     for key, label in keys_labels:
         fair_q, book_q = markets_dict[key]
@@ -487,7 +526,7 @@ def render_zebra_table(markets_dict, keys_labels, b365_odds, b365_prefix="", vig
     st.markdown(table_html, unsafe_allow_html=True)
 
 # ==============================================================================
-# 6. INTERFACCIA UTENTE (PALINSESTO MONDIALE + FILTRO QUOTE SIMILI)
+# 6. INTERFACCIA UTENTE (PALINSESTO MONDIALE + BET365 + FILTRO SIMILI)
 # ==============================================================================
 st.title("⚽ Poisson Bet365 Scanner PRO — Palinsesto Mondiale")
 
@@ -499,7 +538,7 @@ with st.sidebar:
     sel_date = st.date_input("📅 Data Palinsesto", value=datetime.now(timezone.utc).date())
     date_str = sel_date.strftime("%Y%m%d")
 
-    slate = get_daily_global_slate_v4(date_str)
+    slate = get_daily_global_slate_v5(date_str)
     if slate:
         selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
@@ -524,7 +563,7 @@ with st.sidebar:
     st.subheader("🎯 Filtro Quote Simili / Allineate")
     filter_similar = st.toggle("Mostra solo partite con quote simili a Bet365", value=False)
     tol_pct = st.slider("Tolleranza massima scostamento (± %)", 1.0, 15.0, 6.0, 0.5)
-    st.caption("Confronta la tua **Quota Allibrata** con la **Quota Reale Bet365** su 1X2, Over/Under e Goal/NoGoal.")
+    st.caption("Confronta la tua **Quota Allibrata** con la **Quota Reale Bet365**.")
 
 if not slate or not selected_league:
     st.warning("Nessuna partita trovata per la data selezionata. Prova a selezionare un'altra data.")
@@ -555,7 +594,7 @@ else:
         elif fetch_b365:
             st.sidebar.error("Inserisci prima la Chiave API OddsPapi!")
 
-    fonte_label = "✅ CSV Reale Casa/Trasferta + 1°/2° Tempo" if fd_stats else "📊 Classifica Reale ESPN (Global)"
+    fonte_label = "✅ CSV Reale Casa/Trasferta + 1°/2° Tempo" if fd_stats else ("📊 Classifica Reale ESPN" if espn_standings else "📐 Media Lega Standard")
     st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — {fonte_label}")
 
     shown_count = 0
@@ -695,10 +734,10 @@ else:
 
             with t5:
                 if matched_b365_odds:
-                    raw_rows = [{"Mercato Bet365": k, "Quota Bet365": v} for k, v in matched_b365_odds.items() if "[" in k]
+                    raw_rows = [{"Mercato Bet365": k, "Quota Bet365": v} for k, v in sorted(matched_b365_odds.items()) if "[" in k]
                     st.dataframe(pd.DataFrame(raw_rows), use_container_width=True, hide_index=True)
                 else:
                     st.info("Premi **Scarica Quote Reali Bet365** nella barra laterale per popolare le quote di questo campionato.")
 
     if filter_similar and shown_count == 0:
-        st.info("Nessuna partita trovata con questa soglia di tolleranza. Prova ad aumentare la **Tolleranza massima scostamento (± %)** oppure scarica prima le quote Bet365.")
+        st.info("Nessuna partita trovata con questa soglia di tolleranza. Prova ad aumentare la **Tolleranza massima scostamento (± %)**.")
