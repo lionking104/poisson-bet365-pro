@@ -1,3 +1,4 @@
+import re
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -31,23 +32,42 @@ def get_daily_global_slate(date_str):
     leagues_map = {}
     try:
         r = requests.get(url, timeout=15).json()
+        # Mappa ID -> info campionato dall'array principale "leagues"
+        id_to_league = {}
+        for lg in r.get("leagues", []):
+            lid = str(lg.get("id", ""))
+            if lid:
+                id_to_league[lid] = {
+                    "slug": lg.get("slug", "unknown"),
+                    "name": lg.get("name", lg.get("abbreviation", "Campionato")),
+                }
+
         for ev in r.get("events", []):
             status = ev.get("status", {}).get("type", {}).get("state", "")
             if status != "pre":
                 continue
+
             comp = ev["competitions"][0]
-            league_info = ev.get("league", {})
-            slug = league_info.get("slug", "unknown")
-            league_name = league_info.get("name", slug)
-            country = league_info.get("country", {}).get("name", "")
-            label = f"{country} - {league_name}" if country and country not in league_name else league_name
+            uid = ev.get("uid", "") or comp.get("uid", "")
+            m_lid = re.search(r"~l:(\d+)", uid)
+            lid = m_lid.group(1) if m_lid else ""
+
+            if lid in id_to_league:
+                slug = id_to_league[lid]["slug"]
+                league_name = id_to_league[lid]["name"]
+            else:
+                ev_lg = (ev.get("leagues") or [{}])[0] if isinstance(ev.get("leagues"), list) else ev.get("league", {})
+                slug = ev_lg.get("slug", "unknown")
+                league_name = ev_lg.get("name", slug)
+
+            label = f"{league_name} ({slug})" if slug != "unknown" else league_name
 
             home = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "home")
             away = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "away")
             kickoff = ev["date"][11:16]
 
             if label not in leagues_map:
-                leagues_map[label] = {"slug": slug, "league_name": league_name, "country": country, "matches": []}
+                leagues_map[label] = {"slug": slug, "league_name": league_name, "matches": []}
             leagues_map[label]["matches"].append({
                 "time": kickoff,
                 "home": home,
@@ -110,6 +130,8 @@ def get_football_data_stats(fd_code):
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_espn_standings(espn_slug):
     standings = {}
+    if not espn_slug or espn_slug == "unknown":
+        return standings
     try:
         r = requests.get(f"https://site.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings", timeout=10).json()
         for child in r.get("children", []):
@@ -125,19 +147,30 @@ def get_espn_standings(espn_slug):
     return standings
 
 # ==============================================================================
-# 4. ODDSPAPI BET365 (RICERCA TORNEO AUTOMATICA + QUOTE BET365 IN CACHE)
+# 4. ODDSPAPI BET365 (ELENCO TORNEI + QUOTE BET365 IN CACHE)
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_oddspapi_tournaments(api_key):
+    if not api_key:
+        return {}
     url = "https://api.oddspapi.io/v4/tournaments"
     params = {"apiKey": api_key.strip(), "sportId": 10}
     try:
         r = requests.get(url, params=params, timeout=15)
         if r.status_code == 200:
-            return r.json()
+            data = r.json()
+            t_map = {}
+            for t in data:
+                cat = t.get("categoryName", "")
+                name = t.get("tournamentName", "")
+                tid = t.get("tournamentId")
+                if tid:
+                    label = f"{cat} - {name}".strip(" -")
+                    t_map[label] = tid
+            return dict(sorted(t_map.items()))
     except Exception:
         pass
-    return []
+    return {}
 
 @st.cache_data(ttl=43200, show_spinner=False)
 def fetch_oddspapi_bet365(api_key, tournament_id):
@@ -152,7 +185,7 @@ def fetch_oddspapi_bet365(api_key, tournament_id):
         resp = requests.get(url, params=params, timeout=15)
         if resp.status_code == 200:
             return resp.json(), None
-        return None, f"Errore HTTP {resp.status_code}: {resp.text[:200]}"
+        return None, f"Errore HTTP {resp.status_code}: {resp.text[:250]}"
     except Exception as e:
         return None, str(e)
 
@@ -181,19 +214,16 @@ def calc_poisson_markets(lam_h, lam_a, vig_pct=5.5):
     p_ng = sum(mat[0, :]) + sum(mat[:, 0]) - mat[0, 0]
     p_gg = 1 - p_ng
 
-    # Segna Casa / Segna Trasferta (Sì / No)
     p_segna_casa_si = 1 - home_probs[0]
     p_segna_casa_no = home_probs[0]
     p_segna_ospite_si = 1 - away_probs[0]
     p_segna_ospite_no = away_probs[0]
 
-    # Combo U/O 2.5 + BTTS
     p_o25_gg = sum(mat[i, j] for i in range(1, max_g+1) for j in range(1, max_g+1) if i + j >= 3)
     p_o25_ng = max(o25 - p_o25_gg, 0.001)
     p_u25_gg = mat[1, 1]
     p_u25_ng = max((1 - o25) - p_u25_gg, 0.001)
 
-    # Multigol principali
     mg_1_2 = tot_probs[1] + tot_probs[2]
     mg_1_3 = tot_probs[1] + tot_probs[2] + tot_probs[3]
     mg_2_3 = tot_probs[2] + tot_probs[3]
@@ -237,10 +267,16 @@ def calc_poisson_markets(lam_h, lam_a, vig_pct=5.5):
     }
 
 def match_team_name(target, pool):
+    if not pool:
+        return None
     if target in pool:
         return target
-    matches = difflib.get_close_matches(target, list(pool), n=1, cutoff=0.45)
-    return matches[0] if matches else None
+    # Confronto normalizzato case-insensitive
+    lower_map = {p.lower(): p for p in pool}
+    if target.lower() in lower_map:
+        return lower_map[target.lower()]
+    matches = difflib.get_close_matches(target.lower(), list(lower_map.keys()), n=1, cutoff=0.45)
+    return lower_map[matches[0]] if matches else None
 
 # ==============================================================================
 # 6. INTERFACCIA UTENTE (PALINSESTO GIORNALIERO COMPLETO)
@@ -257,14 +293,26 @@ with st.sidebar:
 
     slate = get_daily_global_slate(date_str)
     if slate:
-        selected_league = st.selectbox(f"Campionati in programma oggi ({len(slate)})", list(slate.keys()))
+        selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
         selected_league = None
 
     vig_pct = st.slider("Allibramento Bookmaker (Aggio %)", 0.0, 12.0, 5.5, 0.5)
     st.markdown("---")
+
+    # Selettore torneo OddsPapi (pre-selezionato automaticamente, modificabile manualmente)
+    op_tournaments = get_oddspapi_tournaments(api_key) if api_key else {}
+    selected_op_tid = None
+    if op_tournaments and selected_league:
+        clean_name = slate[selected_league]["league_name"]
+        auto_match = match_team_name(clean_name, op_tournaments.keys())
+        op_keys = list(op_tournaments.keys())
+        default_idx = op_keys.index(auto_match) if auto_match in op_keys else 0
+        chosen_op_label = st.selectbox("🎯 Torneo Bet365 (OddsPapi)", op_keys, index=default_idx)
+        selected_op_tid = op_tournaments[chosen_op_label]
+
     fetch_b365 = st.button("📥 Scarica Quote Reali Bet365 (1 Credito)", type="primary", use_container_width=True)
-    st.caption("La lettura dell'intero palinsesto mondiale e il calcolo delle quote teoriche consumano **0 crediti**.")
+    st.caption("La lettura del palinsesto mondiale e i calcoli Poisson consumano **0 crediti**.")
 
 if not slate or not selected_league:
     st.warning("Nessuna partita trovata per la data selezionata. Prova a selezionare un'altra data.")
@@ -281,20 +329,15 @@ else:
     if fetch_b365:
         if not api_key:
             st.sidebar.error("Inserisci prima la tua Chiave API OddsPapi!")
+        elif not selected_op_tid:
+            st.sidebar.error("Impossibile caricare l'elenco tornei da OddsPapi. Verifica la chiave API.")
         else:
-            with st.spinner("Cerco il torneo su OddsPapi e scarico Bet365..."):
-                tournaments = get_oddspapi_tournaments(api_key)
-                t_names = {f"{t.get('categoryName', '')} {t.get('tournamentName', '')}".strip(): t.get("tournamentId") for t in tournaments}
-                best_match = match_team_name(selected_league, t_names.keys())
-                if best_match:
-                    tid = t_names[best_match]
-                    bet365_data, err = fetch_oddspapi_bet365(api_key, tid)
-                    if err:
-                        st.error(f"Errore OddsPapi: {err}")
-                    else:
-                        st.sidebar.success(f"✅ Quote Bet365 scaricate ({best_match})!")
+            with st.spinner("Scarico quote reali Bet365 da OddsPapi..."):
+                bet365_data, err = fetch_oddspapi_bet365(api_key, selected_op_tid)
+                if err:
+                    st.error(f"Errore OddsPapi: {err}")
                 else:
-                    st.sidebar.warning("Torneo non trovato automaticamente su OddsPapi.")
+                    st.sidebar.success("✅ Quote Bet365 scaricate e salvate in cache!")
 
     fonte_label = "✅ CSV Reale Casa/Trasferta + 1°/2° Tempo" if fd_stats else "📊 Classifica Reale ESPN (Global)"
     st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — {fonte_label}")
@@ -371,5 +414,7 @@ else:
                 })
                 st.dataframe(df_mc, use_container_width=True, hide_index=True)
 
-            if bet365_data:
-                st.json(bet365_data, expanded=False)
+    if bet365_data:
+        st.markdown("---")
+        st.subheader("📦 Risposta Grezza Bet365 (OddsPapi)")
+        st.json(bet365_data, expanded=False)
