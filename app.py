@@ -7,7 +7,7 @@ import difflib
 from scipy.stats import poisson
 from datetime import datetime, timezone
 
-st.set_page_config(page_title="Poisson Bet365 Scanner PRO", page_icon="⚽", layout="wide")
+st.set_page_config(page_title="Calcolatore Quote Teoriche Poisson v6 PRO", page_icon="⚽", layout="wide")
 
 # ==============================================================================
 # STILE CSS (TABELLE PULITE CON RIGHE ALTERNATE COLORATE)
@@ -49,6 +49,14 @@ st.markdown("""<style>
     font-variant-numeric: tabular-nums;
     font-weight: 500;
 }
+.badge-ev {
+    background-color: #fef3c7;
+    color: #92400e;
+    padding: 3px 8px;
+    border-radius: 12px;
+    font-weight: 600;
+    font-size: 12px;
+}
 .badge-match {
     background-color: #dcfce7;
     color: #166534;
@@ -57,15 +65,14 @@ st.markdown("""<style>
     font-weight: 600;
     font-size: 12px;
 }
-.badge-value {
-    background-color: #fef3c7;
-    color: #92400e;
+.badge-bad {
+    background-color: #fee2e2;
+    color: #991b1b;
     padding: 3px 8px;
     border-radius: 12px;
-    font-weight: 600;
     font-size: 12px;
 }
-.badge-diff {
+.badge-none {
     background-color: #e2e8f0;
     color: #475569;
     padding: 3px 8px;
@@ -75,7 +82,7 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 # ==============================================================================
-# 1. MAPPATURA CSV REALI & SLUG ESPN (INCLUSE LEGHE EXTRA-EUROPEE)
+# 1. MAPPATURA SLUG ESPN & CSV FOOTBALL-DATA
 # ==============================================================================
 ESPN_TO_FD = {
     "ita.1": "I1", "ita.2": "I2",
@@ -89,17 +96,31 @@ ESPN_TO_FD = {
 }
 
 SLUG_ALIASES = {
+    "south-african-premiership": "rsa.1",
     "saudi-pro-league": "sau.1",
     "italian-serie-a": "ita.1",
     "italian-serie-b": "ita.2",
     "english-premier-league": "eng.1",
     "english-league-championship": "eng.2",
+    "english-league-one": "eng.3",
+    "english-league-two": "eng.4",
     "spanish-laliga": "esp.1",
+    "spanish-laliga-2": "esp.2",
     "german-bundesliga": "ger.1",
+    "german-2-bundesliga": "ger.2",
     "french-ligue-1": "fra.1",
+    "french-ligue-2": "fra.2",
     "dutch-eredivisie": "ned.1",
     "portuguese-liga": "por.1",
+    "belgian-pro-league": "bel.1",
     "turkish-super-lig": "tur.1",
+    "greek-super-league": "gre.1",
+    "scottish-premiership": "sco.1",
+    "brazilian-serie-a": "bra.1",
+    "argentine-liga-profesional-de-futbol": "arg.1",
+    "mexican-liga-bbva-mx": "mex.1",
+    "japanese-j1-league": "jpn.1",
+    "australian-a-league-men": "aus.1",
 }
 
 def normalize_espn_slug(raw_slug):
@@ -112,7 +133,7 @@ def normalize_espn_slug(raw_slug):
 # 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (0 CREDITI API)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_daily_global_slate_v5(date_str):
+def get_daily_global_slate_v7(date_str):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={date_str}&limit=500"
     leagues_map = {}
     try:
@@ -169,12 +190,34 @@ def get_daily_global_slate_v5(date_str):
     return dict(sorted(leagues_map.items()))
 
 # ==============================================================================
-# 3. STATISTICHE REALI (CSV CASA/TRASFERTA/HT/2H + CLASSIFICA ESPN)
+# 3. DATI CLASSIFICA GREZZI (G, GF, GS) DA ESPN & FOOTBALL-DATA
 # ==============================================================================
 @st.cache_data(ttl=21600, show_spinner=False)
-def get_football_data_stats(fd_code):
+def get_espn_raw_table(espn_slug):
+    """Restituisce Partite Giocate (G), Gol Fatti (GF) e Gol Subiti (GS) reali dalla classifica ESPN."""
+    standings = {}
+    if not espn_slug or espn_slug == "unknown":
+        return standings
+    try:
+        r = requests.get(f"https://site.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings", timeout=10).json()
+        for child in r.get("children", []):
+            for entry in child.get("standings", {}).get("entries", []):
+                name = entry["team"]["displayName"]
+                s = {st_item["name"]: st_item["value"] for st_item in entry.get("stats", [])}
+                gp = int(s.get("gamesPlayed", 0))
+                gf = int(s.get("pointsFor", 0))
+                ga = int(s.get("pointsAgainst", 0))
+                if gp > 0:
+                    standings[name] = {"gp": gp, "gf": gf, "ga": ga}
+    except Exception:
+        pass
+    return standings
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_fd_raw_table(fd_code):
+    """Restituisce G, GF, GS totali (e 1°/2° tempo) dal CSV reale Football-Data."""
     if not fd_code:
-        return None
+        return {}
     for season in ["2627", "2526"]:
         url = f"https://www.football-data.co.uk/mmz4281/{season}/{fd_code}.csv"
         try:
@@ -187,58 +230,29 @@ def get_football_data_stats(fd_code):
                         df = df.dropna(subset=["HTHG", "HTAG"])
                         df["2HG"] = df["FTHG"] - df["HTHG"]
                         df["2AG"] = df["FTAG"] - df["HTAG"]
-
-                    stats = {
-                        "avg_h_ft": df["FTHG"].mean(), "avg_a_ft": df["FTAG"].mean(),
-                        "avg_h_ht": df["HTHG"].mean() if has_ht else df["FTHG"].mean() * 0.44,
-                        "avg_a_ht": df["HTAG"].mean() if has_ht else df["FTAG"].mean() * 0.44,
-                        "avg_h_2h": df["2HG"].mean() if has_ht else df["FTHG"].mean() * 0.56,
-                        "avg_a_2h": df["2AG"].mean() if has_ht else df["FTAG"].mean() * 0.56,
-                        "teams": {}
-                    }
+                    out = {}
                     teams = set(df["HomeTeam"]).union(set(df["AwayTeam"]))
                     for t in teams:
-                        h_df = df[df["HomeTeam"] == t]
-                        a_df = df[df["AwayTeam"] == t]
-                        nh, na = max(len(h_df), 1), max(len(a_df), 1)
-                        stats["teams"][t] = {
-                            "h_gf_ft": h_df["FTHG"].sum() / nh, "h_ga_ft": h_df["FTAG"].sum() / nh,
-                            "a_gf_ft": a_df["FTAG"].sum() / na, "a_ga_ft": a_df["FTHG"].sum() / na,
-                            "h_gf_ht": (h_df["HTHG"].sum() / nh) if has_ht else (h_df["FTHG"].sum() / nh) * 0.44,
-                            "h_ga_ht": (h_df["HTAG"].sum() / nh) if has_ht else (h_df["FTAG"].sum() / nh) * 0.44,
-                            "a_gf_ht": (a_df["HTAG"].sum() / na) if has_ht else (a_df["FTAG"].sum() / na) * 0.44,
-                            "a_ga_ht": (a_df["HTHG"].sum() / na) if has_ht else (a_df["FTHG"].sum() / na) * 0.44,
-                            "h_gf_2h": (h_df["2HG"].sum() / nh) if has_ht else (h_df["FTHG"].sum() / nh) * 0.56,
-                            "h_ga_2h": (h_df["2AG"].sum() / nh) if has_ht else (h_df["FTAG"].sum() / nh) * 0.56,
-                            "a_gf_2h": (a_df["2AG"].sum() / na) if has_ht else (a_df["FTAG"].sum() / na) * 0.56,
-                            "a_ga_2h": (a_df["2HG"].sum() / na) if has_ht else (a_df["FTHG"].sum() / na) * 0.56,
-                        }
-                    return stats
+                        h = df[df["HomeTeam"] == t]
+                        a = df[df["AwayTeam"] == t]
+                        gp = len(h) + len(a)
+                        if gp > 0:
+                            out[t] = {
+                                "gp": gp,
+                                "gf": int(h["FTHG"].sum() + a["FTAG"].sum()),
+                                "ga": int(h["FTAG"].sum() + a["FTHG"].sum()),
+                                "gf_ht": int(h["HTHG"].sum() + a["HTAG"].sum()) if has_ht else None,
+                                "ga_ht": int(h["HTAG"].sum() + a["HTHG"].sum()) if has_ht else None,
+                                "gf_2h": int(h["2HG"].sum() + a["2AG"].sum()) if has_ht else None,
+                                "ga_2h": int(h["2AG"].sum() + a["2HG"].sum()) if has_ht else None,
+                            }
+                    return out
         except Exception:
             continue
-    return None
-
-@st.cache_data(ttl=21600, show_spinner=False)
-def get_espn_standings(espn_slug):
-    standings = {}
-    if not espn_slug or espn_slug == "unknown":
-        return standings
-    try:
-        r = requests.get(f"https://site.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings", timeout=10).json()
-        for child in r.get("children", []):
-            for entry in child.get("standings", {}).get("entries", []):
-                name = entry["team"]["displayName"]
-                s = {st_item["name"]: st_item["value"] for st_item in entry.get("stats", [])}
-                gp = max(s.get("gamesPlayed", 1), 1)
-                gf = s.get("pointsFor", gp * 1.3)
-                ga = s.get("pointsAgainst", gp * 1.3)
-                standings[name] = {"gf": gf / gp, "ga": ga / gp}
-    except Exception:
-        pass
-    return standings
+    return {}
 
 # ==============================================================================
-# 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & ESTRAZIONE ESATTA)
+# 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & QUOTE REALI BET365)
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_oddspapi_tournaments(api_key):
@@ -311,12 +325,10 @@ def fetch_oddspapi_bet365(api_key, tournament_id):
         return None, str(e)
 
 def extract_bet365_fixture_odds(fixture_obj, markets_meta):
-    """Mappa i nomi reali di Bet365 su OddsPapi (es. '1X2 Full Time', 'Over Under Full Time [Over 2.5]')."""
     extracted = {}
     b365 = fixture_obj.get("bookmakerOdds", {}).get("bet365", {})
     markets = b365.get("markets", {})
 
-    # Parole che identificano mercati secondari (da NON confondere coi gol/esito finale)
     exclude_words = ["corner", "card", "booking", "shot", "foul", "offside", "throw", "penalty", "goalscorer", "player", "exact", "correct", "handicap", "asian", "double chance", "draw no bet"]
 
     for mid, mdata in markets.items():
@@ -349,7 +361,6 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
             if is_excluded:
                 continue
 
-            # Determina il periodo: Full Time, First Half (HT) o Second Half (2H)
             if "first half" in mname or "1st half" in mname or "first half" in period:
                 prefix = "HT_"
             elif "second half" in mname or "2nd half" in mname or "second half" in period:
@@ -359,7 +370,6 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
             else:
                 continue
 
-            # 1. Esito Finale / 1°T / 2°T ("1X2 Full Time", "1X2 First Half", "1X2 Second Half")
             if mname.startswith("1x2") or mname in ["match result full time", "full time result"]:
                 if oname in ["1", "home"] or oname.startswith("1 "):
                     extracted[f"{prefix}1"] = val
@@ -368,14 +378,12 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
                 elif oname in ["2", "away"] or oname.startswith("2 "):
                     extracted[f"{prefix}2"] = val
 
-            # 2. Goal / NoGoal ("Both Teams To Score Full Time", "Both Teams To Score First Half", ecc.)
             elif "both teams to score" in mname or "btts" in mname:
                 if "yes" in oname:
                     extracted[f"{prefix}GG"] = val
                 elif "no" in oname:
                     extracted[f"{prefix}NG"] = val
 
-            # 3. Over / Under Squadra ("Home Team Over Under ...", "Away Team Over Under ...")
             elif ("home team" in mname or "team 1" in mname) and ("over under" in mname or "over/under" in mname or "total" in mname):
                 if "0.5" in oname or "0.5" in ohcap:
                     if "over" in oname: extracted[f"{prefix}SEGNA_H_SI"] = val
@@ -385,7 +393,6 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
                     if "over" in oname: extracted[f"{prefix}SEGNA_A_SI"] = val
                     elif "under" in oname: extracted[f"{prefix}SEGNA_A_NO"] = val
 
-            # 4. Over / Under Partita ("Over Under Full Time [Over 2.5]", "Over Under First Half [Over 1.5]", ecc.)
             elif ("over under" in mname or "over/under" in mname or mname.startswith("total goals")) and "team" not in mname:
                 combo_text = f"{oname} {ohcap}"
                 for line in ["0.5", "1.5", "2.5", "3.5"]:
@@ -398,80 +405,96 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
     return extracted
 
 # ==============================================================================
-# 5. MOTORE POISSON COMPLETO (FT, HT, 2H, SEGNA SQUADRA, MULTIGOL, COMBO)
+# 5. MOTORE POISSON IDENTICO AL CENTESIMO AL FILE EXCEL v6 (MATRICE 0-5 GOL)
 # ==============================================================================
-def calc_poisson_markets(lam_h, lam_a, vig_pct=5.5):
-    max_g = 9
-    p_h = [poisson.pmf(i, lam_h) for i in range(max_g + 1)]
-    p_a = [poisson.pmf(j, lam_a) for j in range(max_g + 1)]
+def calc_excel_v6_poisson(lam_h, lam_a):
+    """Replica al centesimo la matrice 0-5 gol e tutte le formule del foglio 'Quote Teoriche (Poisson)'."""
+    p_h = [poisson.pmf(i, lam_h) for i in range(6)]
+    p_a = [poisson.pmf(j, lam_a) for j in range(6)]
     mat = np.outer(p_h, p_a)
+    h21 = float(np.sum(mat))  # Copertura Modello (H21)
+    if h21 <= 0:
+        h21 = 1.0
 
-    p1 = np.sum(np.tril(mat, -1))
-    px = np.sum(np.diag(mat))
-    p2 = np.sum(np.triu(mat, 1))
+    # 1X2
+    p1 = (mat[1,0] + mat[2,0]+mat[2,1] + mat[3,0]+mat[3,1]+mat[3,2] +
+          mat[4,0]+mat[4,1]+mat[4,2]+mat[4,3] + mat[5,0]+mat[5,1]+mat[5,2]+mat[5,3]+mat[5,4]) / h21
+    px = (mat[0,0] + mat[1,1] + mat[2,2] + mat[3,3] + mat[4,4] + mat[5,5]) / h21
+    p2 = (sum(mat[0, 1:6]) + sum(mat[1, 2:6]) + sum(mat[2, 3:6]) + sum(mat[3, 4:6]) + mat[4, 5]) / h21
 
-    tot_probs = {k: sum(mat[i, j] for i in range(max_g+1) for j in range(max_g+1) if i + j == k) for k in range(15)}
-    home_probs = {k: sum(mat[k, :]) for k in range(max_g+1)}
-    away_probs = {k: sum(mat[:, k]) for k in range(max_g+1)}
+    # Under / Over
+    u05 = mat[0, 0] / h21
+    o05 = 1.0 - u05
+    u15 = (mat[0,0] + mat[0,1] + mat[1,0]) / h21
+    o15 = 1.0 - u15
+    u25 = (mat[0,0] + mat[0,1] + mat[0,2] + mat[1,0] + mat[1,1] + mat[2,0]) / h21
+    o25 = 1.0 - u25
+    u35 = (sum(mat[0, 0:4]) + sum(mat[1, 0:3]) + sum(mat[2, 0:2]) + mat[3, 0]) / h21
+    o35 = 1.0 - u35
 
-    o05 = 1 - tot_probs[0]
-    o15 = 1 - (tot_probs[0] + tot_probs[1])
-    o25 = 1 - (tot_probs[0] + tot_probs[1] + tot_probs[2])
-    o35 = 1 - sum(tot_probs[k] for k in range(4))
+    # Entrambe Segnano (Goal / No Goal)
+    p_gg = float(np.sum(mat[1:6, 1:6])) / h21
+    p_ng = 1.0 - p_gg
 
-    p_ng = sum(mat[0, :]) + sum(mat[:, 0]) - mat[0, 0]
-    p_gg = 1 - p_ng
+    # Segna Squadra Casa / Trasferta
+    row_sums = [float(np.sum(mat[i, :])) for i in range(6)]
+    col_sums = [float(np.sum(mat[:, j])) for j in range(6)]
+    p_segna_h_si = sum(row_sums[1:6]) / h21
+    p_segna_h_no = row_sums[0] / h21
+    p_segna_a_si = sum(col_sums[1:6]) / h21
+    p_segna_a_no = col_sums[0] / h21
 
-    p_segna_casa_si = 1 - home_probs[0]
-    p_segna_casa_no = home_probs[0]
-    p_segna_ospite_si = 1 - away_probs[0]
-    p_segna_ospite_no = away_probs[0]
+    # Multigol Partita
+    mg_1_2 = (mat[0,1] + mat[0,2] + mat[1,0] + mat[1,1] + mat[2,0]) / h21
+    mg_1_3 = (sum(mat[0,1:4]) + sum(mat[1,0:3]) + sum(mat[2,0:2]) + mat[3,0]) / h21
+    mg_1_4 = (sum(mat[0,1:5]) + sum(mat[1,0:4]) + sum(mat[2,0:3]) + sum(mat[3,0:2]) + mat[4,0]) / h21
+    mg_2_3 = (mat[0,2] + mat[0,3] + mat[1,1] + mat[1,2] + mat[2,0] + mat[2,1] + mat[3,0]) / h21
+    mg_2_4 = (sum(mat[0,2:5]) + sum(mat[1,1:4]) + sum(mat[2,0:3]) + sum(mat[3,0:2]) + mat[4,0]) / h21
+    mg_2_5 = (sum(mat[0,2:6]) + sum(mat[1,1:5]) + sum(mat[2,0:4]) + sum(mat[3,0:3]) + sum(mat[4,0:2]) + mat[5,0]) / h21
+    mg_3_5 = (sum(mat[0,3:6]) + sum(mat[1,2:5]) + sum(mat[2,1:4]) + sum(mat[3,0:3]) + sum(mat[4,0:2]) + mat[5,0]) / h21
 
-    p_o25_gg = sum(mat[i, j] for i in range(1, max_g+1) for j in range(1, max_g+1) if i + j >= 3)
-    p_o25_ng = max(o25 - p_o25_gg, 0.001)
-    p_u25_gg = mat[1, 1]
-    p_u25_ng = max((1 - o25) - p_u25_gg, 0.001)
+    # Multigol Casa & Trasferta
+    mg_h_1_2 = (row_sums[1] + row_sums[2]) / h21
+    mg_h_1_3 = (row_sums[1] + row_sums[2] + row_sums[3]) / h21
+    mg_h_2_3 = (row_sums[2] + row_sums[3]) / h21
+    mg_h_2_4 = (row_sums[2] + row_sums[3] + row_sums[4]) / h21
 
-    mg_1_2 = tot_probs[1] + tot_probs[2]
-    mg_1_3 = tot_probs[1] + tot_probs[2] + tot_probs[3]
-    mg_2_3 = tot_probs[2] + tot_probs[3]
-    mg_2_4 = tot_probs[2] + tot_probs[3] + tot_probs[4]
-    mg_3_5 = tot_probs[3] + tot_probs[4] + tot_probs[5]
+    mg_a_1_2 = (col_sums[1] + col_sums[2]) / h21
+    mg_a_1_3 = (col_sums[1] + col_sums[2] + col_sums[3]) / h21
+    mg_a_2_3 = (col_sums[2] + col_sums[3]) / h21
+    mg_a_2_4 = (col_sums[2] + col_sums[3] + col_sums[4]) / h21
 
-    mg_h_1_2 = home_probs[1] + home_probs[2]
-    mg_h_1_3 = home_probs[1] + home_probs[2] + home_probs[3]
-    mg_a_1_2 = away_probs[1] + away_probs[2]
-    mg_a_1_3 = away_probs[1] + away_probs[2] + away_probs[3]
+    # Combo U/O 2.5 + BTTS (C55:C58)
+    p_o25_gg = (float(np.sum(mat[1:6, 1:6])) - mat[1, 1]) / h21
+    p_o25_ng = (sum(mat[0, 3:6]) + sum(mat[3:6, 0])) / h21
+    p_u25_gg = mat[1, 1] / h21
+    p_u25_ng = (mat[0,0] + mat[0,1] + mat[0,2] + mat[1,0] + mat[2,0]) / h21
 
-    mult = 1 + (vig_pct / 100.0)
-    def fair(p): return round(1 / max(p, 0.005), 2)
-    def book(p): return round(1 / min(max(p, 0.005) * mult, 0.99), 2)
+    def pack(p):
+        p_clamped = max(float(p), 1e-6)
+        return (round(p_clamped * 100.0, 2), round(1.0 / p_clamped, 2))
 
     return {
-        "lam_h": round(lam_h, 2), "lam_a": round(lam_a, 2),
-        "1": (fair(p1), book(p1)), "X": (fair(px), book(px)), "2": (fair(p2), book(p2)),
-        "O0.5": (fair(o05), book(o05)), "U0.5": (fair(1-o05), book(1-o05)),
-        "O1.5": (fair(o15), book(o15)), "U1.5": (fair(1-o15), book(1-o15)),
-        "O2.5": (fair(o25), book(o25)), "U2.5": (fair(1-o25), book(1-o25)),
-        "O3.5": (fair(o35), book(o35)), "U3.5": (fair(1-o35), book(1-o35)),
-        "GG": (fair(p_gg), book(p_gg)), "NG": (fair(p_ng), book(p_ng)),
-        "SEGNA_H_SI": (fair(p_segna_casa_si), book(p_segna_casa_si)),
-        "SEGNA_H_NO": (fair(p_segna_casa_no), book(p_segna_casa_no)),
-        "SEGNA_A_SI": (fair(p_segna_ospite_si), book(p_segna_ospite_si)),
-        "SEGNA_A_NO": (fair(p_segna_ospite_no), book(p_segna_ospite_no)),
-        "O2.5+GG": (fair(p_o25_gg), book(p_o25_gg)),
-        "O2.5+NG": (fair(p_o25_ng), book(p_o25_ng)),
-        "U2.5+GG": (fair(p_u25_gg), book(p_u25_gg)),
-        "U2.5+NG": (fair(p_u25_ng), book(p_u25_ng)),
-        "MG 1-2": (fair(mg_1_2), book(mg_1_2)),
-        "MG 1-3": (fair(mg_1_3), book(mg_1_3)),
-        "MG 2-3": (fair(mg_2_3), book(mg_2_3)),
-        "MG 2-4": (fair(mg_2_4), book(mg_2_4)),
-        "MG 3-5": (fair(mg_3_5), book(mg_3_5)),
-        "MG Casa 1-2": (fair(mg_h_1_2), book(mg_h_1_2)),
-        "MG Casa 1-3": (fair(mg_h_1_3), book(mg_h_1_3)),
-        "MG Ospite 1-2": (fair(mg_a_1_2), book(mg_a_1_2)),
-        "MG Ospite 1-3": (fair(mg_a_1_3), book(mg_a_1_3)),
+        "lam_h": round(lam_h, 3),
+        "lam_a": round(lam_a, 3),
+        "lam_tot": round(lam_h + lam_a, 3),
+        "cov": round(h21 * 100.0, 2),
+        "1": pack(p1), "X": pack(px), "2": pack(p2),
+        "O0.5": pack(o05), "U0.5": pack(u05),
+        "O1.5": pack(o15), "U1.5": pack(u15),
+        "O2.5": pack(o25), "U2.5": pack(u25),
+        "O3.5": pack(o35), "U3.5": pack(u35),
+        "GG": pack(p_gg), "NG": pack(p_ng),
+        "SEGNA_H_SI": pack(p_segna_h_si), "SEGNA_H_NO": pack(p_segna_h_no),
+        "SEGNA_A_SI": pack(p_segna_a_si), "SEGNA_A_NO": pack(p_segna_a_no),
+        "MG 1-2": pack(mg_1_2), "MG 1-3": pack(mg_1_3), "MG 1-4": pack(mg_1_4),
+        "MG 2-3": pack(mg_2_3), "MG 2-4": pack(mg_2_4), "MG 2-5": pack(mg_2_5), "MG 3-5": pack(mg_3_5),
+        "MG Casa 1-2": pack(mg_h_1_2), "MG Casa 1-3": pack(mg_h_1_3),
+        "MG Casa 2-3": pack(mg_h_2_3), "MG Casa 2-4": pack(mg_h_2_4),
+        "MG Ospite 1-2": pack(mg_a_1_2), "MG Ospite 1-3": pack(mg_a_1_3),
+        "MG Ospite 2-3": pack(mg_a_2_3), "MG Ospite 2-4": pack(mg_a_2_4),
+        "O2.5+GG": pack(p_o25_gg), "O2.5+NG": pack(p_o25_ng),
+        "U2.5+GG": pack(p_u25_gg), "U2.5+NG": pack(p_u25_ng),
     }
 
 def match_team_name(target, pool):
@@ -485,40 +508,48 @@ def match_team_name(target, pool):
     matches = difflib.get_close_matches(target.lower(), list(lower_map.keys()), n=1, cutoff=0.45)
     return lower_map[matches[0]] if matches else None
 
-def render_zebra_table(markets_dict, keys_labels, b365_odds, b365_prefix="", vig_pct=5.5, tol_pct=6.0):
+def render_excel_table(markets_dict, keys_labels, b365_odds, b365_prefix="", tol_pct=5.0):
+    """Replica le colonne del foglio Excel: Mercato | Prob. Reale (%) | Quota Teorica (Fair) | Quota Bookmaker | Margine/Valore (%) | Lettura."""
     rows_html = []
     for key, label in keys_labels:
-        fair_q, book_q = markets_dict[key]
+        prob_pct, fair_q = markets_dict[key]
+        prob_dec = prob_pct / 100.0
         b365_q = b365_odds.get(f"{b365_prefix}{key}") if b365_odds else None
+
         if b365_q:
-            diff_pct = round(((b365_q - book_q) / book_q) * 100, 1)
+            ev = (prob_dec * b365_q) - 1.0  # Formula G25 Excel: =(C25*E25)-1
+            ev_pct = round(ev * 100.0, 1)
             b365_str = f"<strong>{b365_q:.2f}</strong>"
-            if abs(diff_pct) <= tol_pct:
-                badge = f'<span class="badge-match">✅ Simile ({diff_pct:+.1f}%)</span>'
-            elif diff_pct > tol_pct:
-                badge = f'<span class="badge-value">🔥 Valore ({diff_pct:+.1f}%)</span>'
+            ev_str = f"{ev_pct:+.1f}%"
+            if ev > 0.02:
+                badge = '<span class="badge-ev">🔥 Valore Teorico (+EV)</span>'
+            elif ev >= -(tol_pct / 100.0):
+                badge = '<span class="badge-match">✅ In linea con aggio</span>'
             else:
-                badge = f'<span class="badge-diff">📉 Sotto ({diff_pct:+.1f}%)</span>'
+                badge = '<span class="badge-bad">📉 Sottoquotata (Svantaggio)</span>'
         else:
             b365_str = "—"
-            badge = '<span class="badge-diff">—</span>'
+            ev_str = "—"
+            badge = '<span class="badge-none">—</span>'
 
         rows_html.append(
             f'<tr><td><strong>{label}</strong></td>'
-            f'<td class="num-col">{fair_q:.2f}</td>'
-            f'<td class="num-col">{book_q:.2f}</td>'
+            f'<td class="num-col">{prob_pct:.2f}%</td>'
+            f'<td class="num-col"><strong>{fair_q:.2f}</strong></td>'
             f'<td class="num-col">{b365_str}</td>'
+            f'<td class="num-col">{ev_str}</td>'
             f'<td class="num-col">{badge}</td></tr>'
         )
 
     table_html = (
         '<table class="zebra-table">'
         '<thead><tr>'
-        '<th>Mercato</th>'
-        '<th class="num-col">Quota Reale (Fair 100%)</th>'
-        f'<th class="num-col">Quota Allibrata (+{vig_pct}%)</th>'
-        '<th class="num-col">Bet365 Reale</th>'
-        '<th class="num-col">Confronto / Scostamento</th>'
+        '<th>Mercato / Esito</th>'
+        '<th class="num-col">Prob. Reale (%)</th>'
+        '<th class="num-col">Quota Teorica (Fair)</th>'
+        '<th class="num-col">Quota Bet365</th>'
+        '<th class="num-col">Margine / EV (%)</th>'
+        '<th class="num-col">Lettura Matematica</th>'
         '</tr></thead>'
         f'<tbody>{"".join(rows_html)}</tbody>'
         '</table>'
@@ -526,9 +557,9 @@ def render_zebra_table(markets_dict, keys_labels, b365_odds, b365_prefix="", vig
     st.markdown(table_html, unsafe_allow_html=True)
 
 # ==============================================================================
-# 6. INTERFACCIA UTENTE (PALINSESTO MONDIALE + BET365 + FILTRO SIMILI)
+# 6. INTERFACCIA UTENTE (IDENTICA AL FILE EXCEL v6 + PALINSESTO & BET365)
 # ==============================================================================
-st.title("⚽ Poisson Bet365 Scanner PRO — Palinsesto Mondiale")
+st.title("⚽ Calcolatore Quote Teoriche (Poisson v6) — Scanner & Bet365")
 
 with st.sidebar:
     st.header("⚙️ Impostazioni & Palinsesto")
@@ -538,15 +569,13 @@ with st.sidebar:
     sel_date = st.date_input("📅 Data Palinsesto", value=datetime.now(timezone.utc).date())
     date_str = sel_date.strftime("%Y%m%d")
 
-    slate = get_daily_global_slate_v5(date_str)
+    slate = get_daily_global_slate_v7(date_str)
     if slate:
         selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
         selected_league = None
 
-    vig_pct = st.slider("Allibramento Bookmaker (Aggio %)", 0.0, 12.0, 5.5, 0.5)
     st.markdown("---")
-
     op_tournaments = get_oddspapi_tournaments(api_key) if api_key else {}
     selected_op_tid = None
     if op_tournaments and selected_league:
@@ -560,10 +589,18 @@ with st.sidebar:
     fetch_b365 = st.button("📥 Scarica Quote Reali Bet365 (1 Credito)", type="primary", use_container_width=True)
     st.markdown("---")
 
-    st.subheader("🎯 Filtro Quote Simili / Allineate")
-    filter_similar = st.toggle("Mostra solo partite con quote simili a Bet365", value=False)
-    tol_pct = st.slider("Tolleranza massima scostamento (± %)", 1.0, 15.0, 6.0, 0.5)
-    st.caption("Confronta la tua **Quota Allibrata** con la **Quota Reale Bet365**.")
+    st.subheader("🎯 Filtro Partite Allineate / +EV")
+    filter_similar = st.toggle("Mostra solo partite con quote in linea o +EV", value=False)
+    tol_pct = st.slider("Soglia massima aggio accettato (%)", 1.0, 15.0, 5.0, 0.5)
+
+    with st.expander("🧮 Calcolatore Rapido No-Vig (Foglio 2 Excel)"):
+        q1_nv = st.number_input("Quota 1 / Over", 1.01, 50.0, 1.66, 0.01)
+        qx_nv = st.number_input("Quota X (0 se 2 esiti)", 0.0, 50.0, 0.0, 0.01)
+        q2_nv = st.number_input("Quota 2 / Under", 1.01, 50.0, 2.20, 0.01)
+        imps = [1/q1_nv, 1/q2_nv] + ([1/qx_nv] if qx_nv > 1.0 else [])
+        lav = sum(imps)
+        st.write(f"**Lavagna:** {lav*100:.2f}% (Aggio: {(lav-1)*100:.2f}%)")
+        st.write(f"**Fair 1/Over:** `{lav*q1_nv:.2f}`" + (f" | **Fair X:** `{lav*qx_nv:.2f}`" if qx_nv > 1.0 else "") + f" | **Fair 2/Under:** `{lav*q2_nv:.2f}`")
 
 if not slate or not selected_league:
     st.warning("Nessuna partita trovata per la data selezionata. Prova a selezionare un'altra data.")
@@ -573,8 +610,8 @@ else:
     fixtures = league_data["matches"]
     fd_code = ESPN_TO_FD.get(slug)
 
-    fd_stats = get_football_data_stats(fd_code)
-    espn_standings = get_espn_standings(slug) if not fd_stats else {}
+    espn_table = get_espn_raw_table(slug)
+    fd_table = get_fd_raw_table(fd_code)
 
     bet365_fixtures = []
     markets_meta = {}
@@ -594,11 +631,11 @@ else:
         elif fetch_b365:
             st.sidebar.error("Inserisci prima la Chiave API OddsPapi!")
 
-    fonte_label = "✅ CSV Reale Casa/Trasferta + 1°/2° Tempo" if fd_stats else ("📊 Classifica Reale ESPN" if espn_standings else "📐 Media Lega Standard")
+    fonte_label = "✅ Classifica Reale ESPN (G, GF, GS)" if espn_table else ("✅ Statistiche Reali CSV (G, GF, GS)" if fd_table else "✏️ Inserisci i 6 Dati Grezzi dalla Classifica (G, GF, GS)")
     st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — {fonte_label}")
 
     shown_count = 0
-    for fx in fixtures:
+    for idx, fx in enumerate(fixtures):
         h_name, a_name = fx["home"], fx["away"]
 
         matched_b365_odds = {}
@@ -617,120 +654,150 @@ else:
                     matched_b365_odds = extract_bet365_fixture_odds(bfx, markets_meta)
                     break
 
-        if fd_stats:
-            mh = match_team_name(h_name, fd_stats["teams"].keys())
-            ma = match_team_name(a_name, fd_stats["teams"].keys())
+        # Cerca G, GF, GS reali (prima su ESPN, poi su Football-Data)
+        def_h_gp, def_h_gf, def_h_ga = 5, 7, 7
+        def_a_gp, def_a_gf, def_a_ga = 5, 7, 7
+        found_stats = False
+
+        if espn_table:
+            mh = match_team_name(h_name, espn_table.keys())
+            ma = match_team_name(a_name, espn_table.keys())
             if mh and ma:
-                th, ta = fd_stats["teams"][mh], fd_stats["teams"][ma]
-                lam_h_ft = (th["h_gf_ft"] / max(fd_stats["avg_h_ft"], 0.2)) * (ta["a_ga_ft"] / max(fd_stats["avg_h_ft"], 0.2)) * fd_stats["avg_h_ft"]
-                lam_a_ft = (ta["a_gf_ft"] / max(fd_stats["avg_a_ft"], 0.2)) * (th["h_ga_ft"] / max(fd_stats["avg_a_ft"], 0.2)) * fd_stats["avg_a_ft"]
-
-                lam_h_ht = (th["h_gf_ht"] / max(fd_stats["avg_h_ht"], 0.1)) * (ta["a_ga_ht"] / max(fd_stats["avg_h_ht"], 0.1)) * fd_stats["avg_h_ht"]
-                lam_a_ht = (ta["a_gf_ht"] / max(fd_stats["avg_a_ht"], 0.1)) * (th["h_ga_ht"] / max(fd_stats["avg_a_ht"], 0.1)) * fd_stats["avg_a_ht"]
-
-                lam_h_2h = (th["h_gf_2h"] / max(fd_stats["avg_h_2h"], 0.1)) * (ta["a_ga_2h"] / max(fd_stats["avg_h_2h"], 0.1)) * fd_stats["avg_h_2h"]
-                lam_a_2h = (ta["a_gf_2h"] / max(fd_stats["avg_a_2h"], 0.1)) * (th["h_ga_2h"] / max(fd_stats["avg_a_2h"], 0.1)) * fd_stats["avg_a_2h"]
-            else:
-                lam_h_ft, lam_a_ft = 1.45, 1.15
-                lam_h_ht, lam_a_ht = 0.64, 0.50
-                lam_h_2h, lam_a_2h = 0.81, 0.65
-        else:
-            mh = match_team_name(h_name, espn_standings.keys())
-            ma = match_team_name(a_name, espn_standings.keys())
+                def_h_gp, def_h_gf, def_h_ga = espn_table[mh]["gp"], espn_table[mh]["gf"], espn_table[mh]["ga"]
+                def_a_gp, def_a_gf, def_a_ga = espn_table[ma]["gp"], espn_table[ma]["gf"], espn_table[ma]["ga"]
+                found_stats = True
+        if not found_stats and fd_table:
+            mh = match_team_name(h_name, fd_table.keys())
+            ma = match_team_name(a_name, fd_table.keys())
             if mh and ma:
-                lam_h_ft = (espn_standings[mh]["gf"] + espn_standings[ma]["ga"]) / 2
-                lam_a_ft = (espn_standings[ma]["gf"] + espn_standings[mh]["ga"]) / 2
-            else:
-                lam_h_ft, lam_a_ft = 1.45, 1.15
-            lam_h_ht, lam_a_ht = lam_h_ft * 0.44, lam_a_ft * 0.44
-            lam_h_2h, lam_a_2h = lam_h_ft * 0.56, lam_a_ft * 0.56
+                def_h_gp, def_h_gf, def_h_ga = fd_table[mh]["gp"], fd_table[mh]["gf"], fd_table[mh]["ga"]
+                def_a_gp, def_a_gf, def_a_ga = fd_table[ma]["gp"], fd_table[ma]["gf"], fd_table[ma]["ga"]
+                found_stats = True
 
-        m_ft = calc_poisson_markets(lam_h_ft, lam_a_ft, vig_pct)
-        m_ht = calc_poisson_markets(lam_h_ht, lam_a_ht, vig_pct)
-        m_2h = calc_poisson_markets(lam_h_2h, lam_a_2h, vig_pct)
+        # Calcolo anteprima per filtro
+        lam_h_pre = ((def_h_gf / max(def_h_gp, 1)) + (def_a_ga / max(def_a_gp, 1))) / 2.0
+        lam_a_pre = ((def_a_gf / max(def_a_gp, 1)) + (def_h_ga / max(def_h_gp, 1))) / 2.0
+        m_pre = calc_excel_v6_poisson(lam_h_pre, lam_a_pre)
 
-        similar_markets = []
+        aligned_list = []
         if matched_b365_odds:
             check_keys = [
                 ("1", "1"), ("X", "X"), ("2", "2"),
                 ("O1.5", "Over 1.5"), ("U1.5", "Under 1.5"),
                 ("O2.5", "Over 2.5"), ("U2.5", "Under 2.5"),
-                ("GG", "Goal (GG)"), ("NG", "NoGoal (NG)")
+                ("GG", "Goal"), ("NG", "No Goal")
             ]
             for k, lbl in check_keys:
                 b_q = matched_b365_odds.get(k)
                 if b_q:
-                    _, my_book_q = m_ft[k]
-                    diff = abs((b_q - my_book_q) / my_book_q) * 100
-                    if diff <= tol_pct:
-                        similar_markets.append(f"{lbl} ({my_book_q:.2f} vs {b_q:.2f})")
+                    prob_pct, fair_q = m_pre[k]
+                    ev = ((prob_pct / 100.0) * b_q) - 1.0
+                    if ev >= -(tol_pct / 100.0):
+                        aligned_list.append(f"{lbl} (Fair {fair_q:.2f} vs B365 {b_q:.2f})")
 
-        if filter_similar and not similar_markets:
+        if filter_similar and not aligned_list:
             continue
 
         shown_count += 1
-        sim_badge = f" | ✅ {len(similar_markets)} mercati allineati" if similar_markets else (" | 🟢 Bet365 Attivo" if matched_b365_odds else "")
+        badge_hdr = f" | ✅ {len(aligned_list)} mercati in linea/+EV" if aligned_list else (" | 🟢 Bet365 Attivo" if matched_b365_odds else "")
 
-        with st.expander(f"🕒 {fx['time']} UTC | **{h_name} vs {a_name}** — xG Poisson: {m_ft['lam_h']} - {m_ft['lam_a']}{sim_badge}", expanded=True):
-            if similar_markets:
-                st.success(f"🎯 **Mercati allineati (±{tol_pct}%):** " + " • ".join(similar_markets))
+        with st.expander(f"🕒 {fx['time']} UTC | **{h_name} vs {a_name}** — Lambda: {round(lam_h_pre, 3)} vs {round(lam_a_pre, 3)}{badge_hdr}", expanded=True):
+            # SEZIONE 1 IDENTICA AL FOGLIO EXCEL: CELLE MODIFICABILI (G, GF, GS)
+            st.markdown("##### 1. Dati Grezzi dalla Classifica (Modificabili come nelle celle azzurre del tuo Excel)")
+            c1, c2, c3, c4 = st.columns([2.2, 1, 1, 1])
+            c1.markdown(f"**🏠 {h_name}**")
+            h_gp = c2.number_input("Partite Giocate (G)", 1, 100, int(def_h_gp), 1, key=f"hgp_{idx}")
+            h_gf = c3.number_input("Gol Fatti (GF)", 0, 300, int(def_h_gf), 1, key=f"hgf_{idx}")
+            h_ga = c4.number_input("Gol Subiti (GS)", 0, 300, int(def_h_ga), 1, key=f"hga_{idx}")
+
+            c1b, c2b, c3b, c4b = st.columns([2.2, 1, 1, 1])
+            c1b.markdown(f"**✈️ {a_name}**")
+            a_gp = c2b.number_input("Partite Giocate (G)", 1, 100, int(def_a_gp), 1, key=f"agp_{idx}")
+            a_gf = c3b.number_input("Gol Fatti (GF)", 0, 300, int(def_a_gf), 1, key=f"agf_{idx}")
+            a_ga = c4b.number_input("Gol Subiti (GS)", 0, 300, int(def_a_ga), 1, key=f"aga_{idx}")
+
+            # Formula ESATTA delle celle D9 e D10 del tuo Excel:
+            # D9 = ((C6/B6)+(D7/B7))/2   |   D10 = ((C7/B7)+(D6/B6))/2
+            lam_h_ft = ((h_gf / h_gp) + (a_ga / a_gp)) / 2.0
+            lam_a_ft = ((a_gf / a_gp) + (h_ga / h_gp)) / 2.0
+
+            # 1° Tempo (44%) e 2° Tempo (56%)
+            lam_h_ht, lam_a_ht = lam_h_ft * 0.44, lam_a_ft * 0.44
+            lam_h_2h, lam_a_2h = lam_h_ft * 0.56, lam_a_ft * 0.56
+
+            m_ft = calc_excel_v6_poisson(lam_h_ft, lam_a_ft)
+            m_ht = calc_excel_v6_poisson(lam_h_ht, lam_a_ht)
+            m_2h = calc_excel_v6_poisson(lam_h_2h, lam_a_2h)
+
+            st.caption(
+                f"📐 **Media Casa:** {h_gf/h_gp:.2f} GF / {h_ga/h_gp:.2f} GS  •  "
+                f"**Media Trasferta:** {a_gf/a_gp:.2f} GF / {a_ga/a_gp:.2f} GS  •  "
+                f"**Lambda Casa:** `{m_ft['lam_h']}`  •  **Lambda Trasf.:** `{m_ft['lam_a']}`  •  "
+                f"**Lambda Totale:** `{m_ft['lam_tot']}`  •  **Copertura Modello (0-5 gol):** `{m_ft['cov']}%`"
+            )
+
+            if aligned_list:
+                st.success("🎯 **Mercati in linea con aggio o +EV:** " + " • ".join(aligned_list))
 
             t1, t2, t3, t4, t5 = st.tabs([
                 "⏱️ 90 Minuti (FT)",
                 "1️⃣ 1° Tempo (HT)",
                 "2️⃣ 2° Tempo (2H)",
-                "🎯 Segna Squadra, Multigol & Combo",
+                "🎯 Multigol, Segna Squadra & Combo",
                 "📋 Tutti i Mercati Bet365 Scaricati"
             ])
 
             with t1:
                 ft_items = [
-                    ("1", "1"), ("X", "X"), ("2", "2"),
-                    ("O1.5", "Over 1.5"), ("U1.5", "Under 1.5"),
-                    ("O2.5", "Over 2.5"), ("U2.5", "Under 2.5"),
-                    ("O3.5", "Over 3.5"), ("U3.5", "Under 3.5"),
-                    ("GG", "Goal (GG)"), ("NG", "NoGoal (NG)"),
-                    ("SEGNA_H_SI", "Segna Casa Sì"), ("SEGNA_H_NO", "Segna Casa No"),
-                    ("SEGNA_A_SI", "Segna Trasferta Sì"), ("SEGNA_A_NO", "Segna Trasferta No")
+                    ("1", "1 (Casa)"), ("X", "X (Pareggio)"), ("2", "2 (Trasferta)"),
+                    ("U1.5", "Under 1.5"), ("O1.5", "Over 1.5"),
+                    ("U2.5", "Under 2.5"), ("O2.5", "Over 2.5"),
+                    ("U3.5", "Under 3.5"), ("O3.5", "Over 3.5"),
+                    ("GG", "Goal (BTTS Sì)"), ("NG", "No Goal (BTTS No)"),
+                    ("SEGNA_H_SI", "Segna Casa (Sì)"), ("SEGNA_H_NO", "Non Segna Casa (No)"),
+                    ("SEGNA_A_SI", "Segna Trasferta (Sì)"), ("SEGNA_A_NO", "Non Segna Trasferta (No)")
                 ]
-                render_zebra_table(m_ft, ft_items, matched_b365_odds, "", vig_pct, tol_pct)
+                render_excel_table(m_ft, ft_items, matched_b365_odds, "", tol_pct)
 
             with t2:
-                st.caption(f"Gol attesi 1° Tempo: **{m_ht['lam_h']}** vs **{m_ht['lam_a']}**")
+                st.caption(f"Lambda 1° Tempo: **{m_ht['lam_h']}** vs **{m_ht['lam_a']}**")
                 ht_items = [
                     ("1", "1 HT"), ("X", "X HT"), ("2", "2 HT"),
-                    ("O0.5", "Over 0.5 HT"), ("U0.5", "Under 0.5 HT"),
-                    ("O1.5", "Over 1.5 HT"), ("U1.5", "Under 1.5 HT"),
-                    ("GG", "Goal (GG) HT"), ("NG", "NoGoal (NG) HT"),
-                    ("SEGNA_H_SI", "Segna Casa 1°T Sì"), ("SEGNA_H_NO", "Segna Casa 1°T No"),
-                    ("SEGNA_A_SI", "Segna Trasferta 1°T Sì"), ("SEGNA_A_NO", "Segna Trasferta 1°T No")
+                    ("U0.5", "Under 0.5 HT"), ("O0.5", "Over 0.5 HT"),
+                    ("U1.5", "Under 1.5 HT"), ("O1.5", "Over 1.5 HT"),
+                    ("GG", "Goal (BTTS Sì) HT"), ("NG", "No Goal (BTTS No) HT"),
+                    ("SEGNA_H_SI", "Segna Casa 1°T (Sì)"), ("SEGNA_H_NO", "Non Segna Casa 1°T (No)"),
+                    ("SEGNA_A_SI", "Segna Trasferta 1°T (Sì)"), ("SEGNA_A_NO", "Non Segna Trasferta 1°T (No)")
                 ]
-                render_zebra_table(m_ht, ht_items, matched_b365_odds, "HT_", vig_pct, tol_pct)
+                render_excel_table(m_ht, ht_items, matched_b365_odds, "HT_", tol_pct)
 
             with t3:
-                st.caption(f"Gol attesi 2° Tempo: **{m_2h['lam_h']}** vs **{m_2h['lam_a']}**")
+                st.caption(f"Lambda 2° Tempo: **{m_2h['lam_h']}** vs **{m_2h['lam_a']}**")
                 h2_items = [
                     ("1", "1 2H"), ("X", "X 2H"), ("2", "2 2H"),
-                    ("O0.5", "Over 0.5 2H"), ("U0.5", "Under 0.5 2H"),
-                    ("O1.5", "Over 1.5 2H"), ("U1.5", "Under 1.5 2H"),
-                    ("GG", "Goal (GG) 2H"), ("NG", "NoGoal (NG) 2H"),
-                    ("SEGNA_H_SI", "Segna Casa 2°T Sì"), ("SEGNA_H_NO", "Segna Casa 2°T No"),
-                    ("SEGNA_A_SI", "Segna Trasferta 2°T Sì"), ("SEGNA_A_NO", "Segna Trasferta 2°T No")
+                    ("U0.5", "Under 0.5 2H"), ("O0.5", "Over 0.5 2H"),
+                    ("U1.5", "Under 1.5 2H"), ("O1.5", "Over 1.5 2H"),
+                    ("GG", "Goal (BTTS Sì) 2H"), ("NG", "No Goal (BTTS No) 2H"),
+                    ("SEGNA_H_SI", "Segna Casa 2°T (Sì)"), ("SEGNA_H_NO", "Non Segna Casa 2°T (No)"),
+                    ("SEGNA_A_SI", "Segna Trasferta 2°T (Sì)"), ("SEGNA_A_NO", "Non Segna Trasferta 2°T (No)")
                 ]
-                render_zebra_table(m_2h, h2_items, matched_b365_odds, "2H_", vig_pct, tol_pct)
+                render_excel_table(m_2h, h2_items, matched_b365_odds, "2H_", tol_pct)
 
             with t4:
                 mc_items = [
-                    ("SEGNA_H_SI", "Segna Casa Sì"), ("SEGNA_H_NO", "Segna Casa No"),
-                    ("SEGNA_A_SI", "Segna Trasferta Sì"), ("SEGNA_A_NO", "Segna Trasferta No"),
-                    ("MG 1-2", "MG 1-2"), ("MG 1-3", "MG 1-3"), ("MG 2-3", "MG 2-3"),
-                    ("MG 2-4", "MG 2-4"), ("MG 3-5", "MG 3-5"),
-                    ("MG Casa 1-2", "MG Casa 1-2"), ("MG Casa 1-3", "MG Casa 1-3"),
-                    ("MG Ospite 1-2", "MG Ospite 1-2"), ("MG Ospite 1-3", "MG Ospite 1-3"),
-                    ("O2.5+GG", "Over 2.5 + GG"), ("O2.5+NG", "Over 2.5 + NG"),
-                    ("U2.5+GG", "Under 2.5 + GG"), ("U2.5+NG", "Under 2.5 + NG")
+                    ("MG 1-2", "Multigol 1-2"), ("MG 1-3", "Multigol 1-3"), ("MG 1-4", "Multigol 1-4"),
+                    ("MG 2-3", "Multigol 2-3"), ("MG 2-4", "Multigol 2-4"), ("MG 2-5", "Multigol 2-5"),
+                    ("MG 3-5", "Multigol 3-5"),
+                    ("MG Casa 1-2", "Multigol Casa 1-2"), ("MG Casa 1-3", "Multigol Casa 1-3"),
+                    ("MG Casa 2-3", "Multigol Casa 2-3"), ("MG Casa 2-4", "Multigol Casa 2-4"),
+                    ("MG Ospite 1-2", "Multigol Trasf. 1-2"), ("MG Ospite 1-3", "Multigol Trasf. 1-3"),
+                    ("MG Ospite 2-3", "Multigol Trasf. 2-3"), ("MG Ospite 2-4", "Multigol Trasf. 2-4"),
+                    ("SEGNA_H_SI", "Segna Casa (Sì)"), ("SEGNA_H_NO", "Non Segna Casa (No)"),
+                    ("SEGNA_A_SI", "Segna Trasferta (Sì)"), ("SEGNA_A_NO", "Non Segna Trasferta (No)"),
+                    ("O2.5+GG", "Over 2.5 & Goal (BTTS Sì)"), ("O2.5+NG", "Over 2.5 & No Goal (BTTS No)"),
+                    ("U2.5+GG", "Under 2.5 & Goal (BTTS Sì)"), ("U2.5+NG", "Under 2.5 & No Goal (BTTS No)")
                 ]
-                render_zebra_table(m_ft, mc_items, matched_b365_odds, "", vig_pct, tol_pct)
+                render_excel_table(m_ft, mc_items, matched_b365_odds, "", tol_pct)
 
             with t5:
                 if matched_b365_odds:
@@ -740,4 +807,4 @@ else:
                     st.info("Premi **Scarica Quote Reali Bet365** nella barra laterale per popolare le quote di questo campionato.")
 
     if filter_similar and shown_count == 0:
-        st.info("Nessuna partita trovata con questa soglia di tolleranza. Prova ad aumentare la **Tolleranza massima scostamento (± %)**.")
+        st.info("Nessuna partita trovata con questa soglia. Prova ad aumentare la **Soglia massima aggio accettato (%)**.")
