@@ -91,7 +91,7 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 # ==============================================================================
-# 1. MAPPATURA SLUG ESPN & CSV FOOTBALL-DATA
+# 1. MAPPATURE MULTI-FONTE (ESPN + THESPORTSDB + FOOTBALL-DATA)
 # ==============================================================================
 ESPN_TO_FD = {
     "ita.1": "I1", "ita.2": "I2",
@@ -132,6 +132,48 @@ SLUG_ALIASES = {
     "australian-a-league-men": "aus.1",
 }
 
+SLUG_TO_TSDB = {
+    "rsa.1": "4809",  # South African Premier Division
+    "sau.1": "4668",  # Saudi Pro League
+    "ita.1": "4332",  # Italian Serie A
+    "ita.2": "4394",  # Italian Serie B
+    "eng.1": "4328",  # English Premier League
+    "eng.2": "4329",  # English League Championship
+    "eng.3": "4396",  # English League 1
+    "eng.4": "4397",  # English League 2
+    "esp.1": "4335",  # Spanish La Liga
+    "esp.2": "4400",  # Spanish Segunda Division
+    "ger.1": "4331",  # German Bundesliga
+    "ger.2": "4399",  # German 2. Bundesliga
+    "fra.1": "4334",  # French Ligue 1
+    "fra.2": "4401",  # French Ligue 2
+    "ned.1": "4337",  # Dutch Eredivisie
+    "por.1": "4344",  # Portuguese Primeira Liga
+    "bel.1": "4338",  # Belgian Pro League
+    "tur.1": "4339",  # Turkish Super Lig
+    "gre.1": "4336",  # Greek Super League
+    "sco.1": "4330",  # Scottish Premier League
+    "bra.1": "4351",  # Brazilian Serie A
+    "arg.1": "4406",  # Argentine Primera Division
+    "mex.1": "4350",  # Mexican Primera League
+    "jpn.1": "4633",  # Japanese J1 League
+    "aus.1": "4356",  # Australian A-League
+    "usa.1": "4346",  # American Major League Soccer
+    "chn.1": "4359",  # Chinese Super League
+    "kor.1": "4689",  # South Korean K League 1
+    "nor.1": "4358",  # Norwegian Eliteserien
+    "swe.1": "4347",  # Swedish Allsvenskan
+    "den.1": "4340",  # Danish Superliga
+    "sui.1": "4675",  # Swiss Super League
+    "aut.1": "4621",  # Austrian Bundesliga
+    "pol.1": "4422",  # Polish Ekstraklasa
+    "cze.1": "4631",  # Czech First League
+    "rou.1": "4691",  # Romanian Liga 1
+    "cro.1": "4629",  # Croatian Prva HNL
+    "col.1": "4630",  # Colombian Categoría Primera A
+    "chi.1": "4628",  # Chilean Primera División
+}
+
 def normalize_espn_slug(raw_slug):
     if not raw_slug or raw_slug == "unknown":
         return None
@@ -140,7 +182,7 @@ def normalize_espn_slug(raw_slug):
 
 def clean_team_str(name):
     s = name.lower().strip()
-    s = re.sub(r"\b(fc|cf|sc|ac|as|afc|ssc|us|cd|ud|rcd|ca|cs|fk|sk|bk|if|ik|sv|vfl|vfb|tsg|fsv)\b", "", s)
+    s = re.sub(r"\b(fc|cf|sc|ac|as|afc|ssc|us|cd|ud|rcd|ca|cs|fk|sk|bk|if|ik|sv|vfl|vfb|tsg|fsv|club|deportivo|atletico|sporting)\b", "", s)
     return re.sub(r"\s+", " ", s).strip()
 
 def match_team_name(target, pool):
@@ -159,10 +201,10 @@ def match_team_name(target, pool):
     return clean_map[matches[0]] if matches else None
 
 # ==============================================================================
-# 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (CON TEAM ID ESPN)
+# 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (0 CREDITI API)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_daily_global_slate_v8(date_str):
+def get_daily_global_slate_v9(date_str):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={date_str}&limit=500"
     leagues_map = {}
     try:
@@ -220,7 +262,7 @@ def get_daily_global_slate_v8(date_str):
     return dict(sorted(leagues_map.items()))
 
 # ==============================================================================
-# 3. ESTRAZIONE AUTOMATICA G, GF, GS (ESPN STANDINGS + TEAM SCHEDULE + CSV)
+# 3. CATENA AUTOMATICA A 4 FONTI REALI PER ESTRARRE G, GF, GS
 # ==============================================================================
 def _parse_espn_standings_node(node, by_id, by_name):
     if isinstance(node, dict):
@@ -234,7 +276,7 @@ def _parse_espn_standings_node(node, by_id, by_name):
                 gf = int(s.get("pointsFor", 0))
                 ga = int(s.get("pointsAgainst", 0))
                 if gp > 0:
-                    rec = {"gp": gp, "gf": gf, "ga": ga, "source": "Classifica Reale"}
+                    rec = {"gp": gp, "gf": gf, "ga": ga, "source": "Classifica Reale ESPN"}
                     if tid:
                         by_id[tid] = rec
                     if tname:
@@ -264,36 +306,33 @@ def get_espn_league_stats_auto(espn_slug):
     return by_id, by_name
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def get_espn_team_recent_stats(espn_slug, team_id):
-    """Fallback automatico: calcola G, GF, GS reali direttamente dalle partite giocate dalla squadra."""
-    if not espn_slug or not team_id:
-        return None
-    try:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_slug}/teams/{team_id}/schedule"
-        r = requests.get(url, timeout=10).json()
-        gp, gf, ga = 0, 0, 0
-        for ev in r.get("events", []):
-            comp = ev.get("competitions", [{}])[0]
-            state = comp.get("status", {}).get("type", {}).get("state", "")
-            if state == "post":
-                for c in comp.get("competitors", []):
-                    score_val = c.get("score", {}).get("value") if isinstance(c.get("score"), dict) else c.get("score")
-                    if score_val is None:
-                        continue
-                    goals = int(float(score_val))
-                    if str(c.get("team", {}).get("id", "")) == str(team_id):
-                        gf += goals
-                        gp += 1
-                    else:
-                        ga += goals
-        if gp > 0:
-            return {"gp": gp, "gf": gf, "ga": ga, "source": "Storico Match Giocati"}
-    except Exception:
-        pass
-    return None
+def get_tsdb_league_stats_auto(espn_slug):
+    """Fonte 2: Classifiche reali TheSportsDB (Sudafrica, Arabia, Brasile, Sudamerica, Europa, ecc.)."""
+    tsdb_id = SLUG_TO_TSDB.get(espn_slug)
+    if not tsdb_id:
+        return {}
+    out = {}
+    for season in ["2026-2027", "2025-2026", "2026"]:
+        url = f"https://www.thesportsdb.com/api/v1/json/3/lookuptable.php?l={tsdb_id}&s={season}"
+        try:
+            r = requests.get(url, timeout=10).json()
+            table = r.get("table") or []
+            for row in table:
+                tname = row.get("strTeam", "")
+                gp = int(row.get("intPlayed") or 0)
+                gf = int(row.get("intGoalsFor") or 0)
+                ga = int(row.get("intGoalsAgainst") or 0)
+                if tname and gp > 0:
+                    out[tname] = {"gp": gp, "gf": gf, "ga": ga, "source": f"Classifica Reale TheSportsDB ({season})"}
+            if out:
+                return out
+        except Exception:
+            continue
+    return out
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_fd_raw_table(fd_code):
+    """Fonte 3: Archivio CSV Reale Football-Data.co.uk."""
     if not fd_code:
         return {}
     for season in ["2627", "2526"]:
@@ -320,6 +359,39 @@ def get_fd_raw_table(fd_code):
         except Exception:
             continue
     return {}
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_espn_team_recent_stats(espn_slug, team_id):
+    """Fonte 4: Calcolo diretto dai risultati reali già giocati dalla squadra su ESPN."""
+    if not espn_slug or not team_id:
+        return None
+    for url in [
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_slug}/teams/{team_id}/schedule",
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/teams/{team_id}/schedule"
+    ]:
+        try:
+            r = requests.get(url, timeout=10).json()
+            gp, gf, ga = 0, 0, 0
+            for ev in r.get("events", []):
+                comp = ev.get("competitions", [{}])[0]
+                state = comp.get("status", {}).get("type", {}).get("state", "")
+                if state == "post":
+                    for c in comp.get("competitors", []):
+                        score_obj = c.get("score")
+                        score_val = score_obj.get("value") if isinstance(score_obj, dict) else score_obj
+                        if score_val is None:
+                            continue
+                        goals = int(float(score_val))
+                        if str(c.get("team", {}).get("id", "")) == str(team_id):
+                            gf += goals
+                            gp += 1
+                        else:
+                            ga += goals
+            if gp > 0:
+                return {"gp": gp, "gf": gf, "ga": ga, "source": "Storico Match Giocati Reali"}
+        except Exception:
+            continue
+    return None
 
 # ==============================================================================
 # 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & QUOTE REALI BET365)
@@ -607,7 +679,7 @@ def render_excel_table(markets_dict, keys_labels, b365_odds, b365_prefix="", tol
     st.markdown(table_html, unsafe_allow_html=True)
 
 # ==============================================================================
-# 6. INTERFACCIA UTENTE (100% AUTOMATICA + BET365 + FILTRO ALLINEAMENTO)
+# 6. INTERFACCIA UTENTE (100% AUTOMATICA DA STATISTICHE REALI + BET365)
 # ==============================================================================
 st.title("⚽ Calcolatore Quote Teoriche (Poisson v6) — Automatico & Bet365")
 
@@ -619,7 +691,7 @@ with st.sidebar:
     sel_date = st.date_input("📅 Data Palinsesto", value=datetime.now(timezone.utc).date())
     date_str = sel_date.strftime("%Y%m%d")
 
-    slate = get_daily_global_slate_v8(date_str)
+    slate = get_daily_global_slate_v9(date_str)
     if slate:
         selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
@@ -640,7 +712,7 @@ with st.sidebar:
     st.markdown("---")
 
     st.subheader("🎯 Filtro Partite Allineate / +EV")
-    filter_similar = st.toggle("Mostra solo partite con quote in linea o +EV", value=False)
+    filter_similar = st.toggle("Mostra solo partite con mercati in linea o +EV", value=False)
     tol_pct = st.slider("Soglia massima aggio accettato (%)", 1.0, 15.0, 5.0, 0.5)
 
     with st.expander("🧮 Calcolatore Rapido No-Vig (Foglio 2 Excel)"):
@@ -660,7 +732,9 @@ else:
     fixtures = league_data["matches"]
     fd_code = ESPN_TO_FD.get(slug)
 
+    # Carica tutte le fonti reali disponibili per questo campionato
     espn_by_id, espn_by_name = get_espn_league_stats_auto(slug)
+    tsdb_table = get_tsdb_league_stats_auto(slug)
     fd_table = get_fd_raw_table(fd_code)
 
     bet365_fixtures = []
@@ -681,23 +755,23 @@ else:
         elif fetch_b365:
             st.sidebar.error("Inserisci prima la Chiave API OddsPapi!")
 
-    st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — Estrazione Automatica Dati Reali")
+    st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — Poisson v6 da Dati Reali")
 
     def resolve_team_stats(team_name, team_id):
-        # 1. Prova per ID esatto nella classifica ESPN
         if team_id and team_id in espn_by_id:
             return espn_by_id[team_id]
-        # 2. Prova per nome normalizzato nella classifica ESPN
         if espn_by_name:
             m = match_team_name(team_name, espn_by_name.keys())
             if m:
                 return espn_by_name[m]
-        # 3. Prova nell'archivio CSV Football-Data
+        if tsdb_table:
+            m = match_team_name(team_name, tsdb_table.keys())
+            if m:
+                return tsdb_table[m]
         if fd_table:
             m = match_team_name(team_name, fd_table.keys())
             if m:
                 return fd_table[m]
-        # 4. Calcola automaticamente dai risultati reali già giocati dalla squadra su ESPN
         sched = get_espn_team_recent_stats(slug, team_id)
         if sched:
             return sched
@@ -726,7 +800,7 @@ else:
                     break
 
         if not h_stats or not a_stats:
-            st.warning(f"⚠️ **{h_name} vs {a_name}**: statistiche stagionali non ancora pubblicate dalle fonti ufficiali per questo torneo.")
+            st.warning(f"⚠️ **{h_name} vs {a_name}**: statistiche stagionali non ancora pubblicate per questo torneo.")
             continue
 
         h_gp, h_gf, h_ga = h_stats["gp"], h_stats["gf"], h_stats["ga"]
@@ -768,7 +842,7 @@ else:
         with st.expander(f"🕒 {fx['time']} UTC | **{h_name} vs {a_name}** — Lambda: {m_ft['lam_h']} vs {m_ft['lam_a']}{badge_hdr}", expanded=True):
             st.markdown(
                 f'<div class="stats-pill">'
-                f'📊 <strong>Dati Estratti in Automatico ({h_stats["source"]}):</strong><br>'
+                f'📊 <strong>Dati Reali Estratti ({h_stats["source"]}):</strong><br>'
                 f'🏠 <strong>{h_name}:</strong> {h_gp} G • {h_gf} GF ({h_gf/h_gp:.2f}/p) • {h_ga} GS ({h_ga/h_gp:.2f}/p)<br>'
                 f'✈️ <strong>{a_name}:</strong> {a_gp} G • {a_gf} GF ({a_gf/a_gp:.2f}/p) • {a_ga} GS ({a_ga/a_gp:.2f}/p)<br>'
                 f'📐 <strong>Lambda Casa:</strong> <code>{m_ft["lam_h"]}</code> • '
