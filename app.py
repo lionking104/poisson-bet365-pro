@@ -6,8 +6,19 @@ import requests
 import difflib
 from scipy.stats import poisson
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 st.set_page_config(page_title="Calcolatore Quote Teoriche Poisson v6 PRO", page_icon="⚽", layout="wide")
+
+ITALY_TZ = ZoneInfo("Europe/Rome")
+
+def utc_to_italy(iso_str):
+    try:
+        dt_utc = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        dt_it = dt_utc.astimezone(ITALY_TZ)
+        return dt_it.strftime("%Y-%m-%d"), dt_it.strftime("%H:%M")
+    except Exception:
+        return iso_str[:10], iso_str[11:16]
 
 # ==============================================================================
 # STILE CSS (TABELLE PULITE CON RIGHE ALTERNATE COLORATE)
@@ -133,45 +144,45 @@ SLUG_ALIASES = {
 }
 
 SLUG_TO_TSDB = {
-    "rsa.1": "4809",  # South African Premier Division
-    "sau.1": "4668",  # Saudi Pro League
-    "ita.1": "4332",  # Italian Serie A
-    "ita.2": "4394",  # Italian Serie B
-    "eng.1": "4328",  # English Premier League
-    "eng.2": "4329",  # English League Championship
-    "eng.3": "4396",  # English League 1
-    "eng.4": "4397",  # English League 2
-    "esp.1": "4335",  # Spanish La Liga
-    "esp.2": "4400",  # Spanish Segunda Division
-    "ger.1": "4331",  # German Bundesliga
-    "ger.2": "4399",  # German 2. Bundesliga
-    "fra.1": "4334",  # French Ligue 1
-    "fra.2": "4401",  # French Ligue 2
-    "ned.1": "4337",  # Dutch Eredivisie
-    "por.1": "4344",  # Portuguese Primeira Liga
-    "bel.1": "4338",  # Belgian Pro League
-    "tur.1": "4339",  # Turkish Super Lig
-    "gre.1": "4336",  # Greek Super League
-    "sco.1": "4330",  # Scottish Premier League
-    "bra.1": "4351",  # Brazilian Serie A
-    "arg.1": "4406",  # Argentine Primera Division
-    "mex.1": "4350",  # Mexican Primera League
-    "jpn.1": "4633",  # Japanese J1 League
-    "aus.1": "4356",  # Australian A-League
-    "usa.1": "4346",  # American Major League Soccer
-    "chn.1": "4359",  # Chinese Super League
-    "kor.1": "4689",  # South Korean K League 1
-    "nor.1": "4358",  # Norwegian Eliteserien
-    "swe.1": "4347",  # Swedish Allsvenskan
-    "den.1": "4340",  # Danish Superliga
-    "sui.1": "4675",  # Swiss Super League
-    "aut.1": "4621",  # Austrian Bundesliga
-    "pol.1": "4422",  # Polish Ekstraklasa
-    "cze.1": "4631",  # Czech First League
-    "rou.1": "4691",  # Romanian Liga 1
-    "cro.1": "4629",  # Croatian Prva HNL
-    "col.1": "4630",  # Colombian Categoría Primera A
-    "chi.1": "4628",  # Chilean Primera División
+    "rsa.1": "4809",
+    "sau.1": "4668",
+    "ita.1": "4332",
+    "ita.2": "4394",
+    "eng.1": "4328",
+    "eng.2": "4329",
+    "eng.3": "4396",
+    "eng.4": "4397",
+    "esp.1": "4335",
+    "esp.2": "4400",
+    "ger.1": "4331",
+    "ger.2": "4399",
+    "fra.1": "4334",
+    "fra.2": "4401",
+    "ned.1": "4337",
+    "por.1": "4344",
+    "bel.1": "4338",
+    "tur.1": "4339",
+    "gre.1": "4336",
+    "sco.1": "4330",
+    "bra.1": "4351",
+    "arg.1": "4406",
+    "mex.1": "4350",
+    "jpn.1": "4633",
+    "aus.1": "4356",
+    "usa.1": "4346",
+    "chn.1": "4359",
+    "kor.1": "4689",
+    "nor.1": "4358",
+    "swe.1": "4347",
+    "den.1": "4340",
+    "sui.1": "4675",
+    "aut.1": "4621",
+    "pol.1": "4422",
+    "cze.1": "4631",
+    "rou.1": "4691",
+    "cro.1": "4629",
+    "col.1": "4630",
+    "chi.1": "4628",
 }
 
 def normalize_espn_slug(raw_slug):
@@ -201,10 +212,10 @@ def match_team_name(target, pool):
     return clean_map[matches[0]] if matches else None
 
 # ==============================================================================
-# 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (0 CREDITI API)
+# 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (ORA ITALIANA EUROPE/ROME)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_daily_global_slate_v10(date_str):
+def get_daily_global_slate_v11(date_str):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={date_str}&limit=500"
     leagues_map = {}
     try:
@@ -247,11 +258,13 @@ def get_daily_global_slate_v10(date_str):
 
             h_comp = next(c for c in comp["competitors"] if c["homeAway"] == "home")
             a_comp = next(c for c in comp["competitors"] if c["homeAway"] == "away")
+            it_date, it_time = utc_to_italy(ev["date"])
 
             if label not in leagues_map:
                 leagues_map[label] = {"slug": norm_slug, "league_name": league_name, "matches": []}
             leagues_map[label]["matches"].append({
-                "time": ev["date"][11:16],
+                "date": it_date,
+                "time": it_time,
                 "home": h_comp["team"]["displayName"],
                 "home_id": str(h_comp["team"].get("id", "")),
                 "away": a_comp["team"]["displayName"],
@@ -266,7 +279,6 @@ def get_daily_global_slate_v10(date_str):
 # ==============================================================================
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_fd_home_away_table(fd_code):
-    """Fonte 1: CSV Reale Football-Data (G, GF, GS separati Casa e Trasferta + 1°/2° Tempo)."""
     if not fd_code:
         return {}
     for season in ["2627", "2526"]:
@@ -315,7 +327,6 @@ def get_fd_home_away_table(fd_code):
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_espn_team_home_away_stats(espn_slug, team_id):
-    """Fonte 2: Calendario risultati reali ESPN filtrato ESCLUSIVAMENTE per partite in Casa e Trasferta."""
     if not espn_slug or not team_id:
         return None
     for url in [
@@ -328,7 +339,6 @@ def get_espn_team_home_away_stats(espn_slug, team_id):
             a_gp, a_gf, a_ga = 0, 0, 0
 
             for ev in r.get("events", []):
-                # Considera solo partite dello stesso campionato/lega se possibile
                 ev_slug = ev.get("league", {}).get("slug", "")
                 if ev_slug and espn_slug != "unknown" and normalize_espn_slug(ev_slug) != espn_slug:
                     continue
@@ -382,7 +392,6 @@ def _parse_espn_standings_home_away(node, by_id, by_name):
                 tname = team.get("displayName", "")
                 s = {st_item["name"]: st_item["value"] for st_item in entry.get("stats", [])}
 
-                # Statistiche Casa e Trasferta specifiche su ESPN standings
                 h_gp = int(s.get("homeGamesPlayed") or 0)
                 h_gf = int(s.get("homePointsFor") or 0)
                 h_ga = int(s.get("homePointsAgainst") or 0)
@@ -409,7 +418,6 @@ def _parse_espn_standings_home_away(node, by_id, by_name):
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_espn_standings_ha(espn_slug):
-    """Fonte 3: Classifica ESPN con split specifico Casa (homeGamesPlayed) e Trasferta (awayGamesPlayed)."""
     by_id, by_name = {}, {}
     if not espn_slug or espn_slug == "unknown":
         return by_id, by_name
@@ -428,7 +436,6 @@ def get_espn_standings_ha(espn_slug):
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_tsdb_league_events_ha(espn_slug):
-    """Fonte 4: Calcola G, GF, GS Casa e Trasferta dalle partite reali della stagione su TheSportsDB."""
     tsdb_id = SLUG_TO_TSDB.get(espn_slug)
     if not tsdb_id:
         return {}
@@ -463,7 +470,7 @@ def get_tsdb_league_events_ha(espn_slug):
     return out
 
 # ==============================================================================
-# 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & QUOTE REALI BET365)
+# 4. ODDSPAPI BET365 (TORNEI, PARTECIPANTI, MERCATI & MULTIGOL/COMBO/FT/HT/2H)
 # ==============================================================================
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_oddspapi_tournaments(api_key):
@@ -581,6 +588,7 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
             else:
                 continue
 
+            # 1X2
             if mname.startswith("1x2") or mname in ["match result full time", "full time result"]:
                 if oname in ["1", "home"] or oname.startswith("1 "):
                     extracted[f"{prefix}1"] = val
@@ -589,21 +597,50 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
                 elif oname in ["2", "away"] or oname.startswith("2 "):
                     extracted[f"{prefix}2"] = val
 
-            elif "both teams to score" in mname or "btts" in mname:
+            # Goal / No Goal (BTTS)
+            elif ("both teams to score" in mname or "btts" in mname) and "over" not in mname and "under" not in mname and "total" not in mname:
                 if "yes" in oname:
                     extracted[f"{prefix}GG"] = val
                 elif "no" in oname:
                     extracted[f"{prefix}NG"] = val
 
-            elif ("home team" in mname or "team 1" in mname) and ("over under" in mname or "over/under" in mname or "total" in mname):
+            # Combo Over/Under 2.5 + Goal/No Goal
+            elif ("both teams to score" in mname or "btts" in mname) and ("2.5" in mname or "2.5" in oname or "2.5" in ohcap):
+                combo = f"{mname} {oname}"
+                if "over" in combo and "yes" in combo:
+                    extracted[f"{prefix}O2.5+GG"] = val
+                elif "over" in combo and "no" in combo:
+                    extracted[f"{prefix}O2.5+NG"] = val
+                elif "under" in combo and "yes" in combo:
+                    extracted[f"{prefix}U2.5+GG"] = val
+                elif "under" in combo and "no" in combo:
+                    extracted[f"{prefix}U2.5+NG"] = val
+
+            # Multigol Casa / Trasferta / Partita
+            elif any(w in mname for w in ["multi", "band", "range", "number of goals", "goal range", "total goals"]):
+                rng_match = re.search(r"\b([1-3])\s*[-–to]+\s*([2-5])\b", f"{mname} {oname} {ohcap}")
+                if rng_match and "no" not in oname:
+                    rng = f"{rng_match.group(1)}-{rng_match.group(2)}"
+                    if "home" in mname or "team 1" in mname:
+                        extracted[f"{prefix}MG Casa {rng}"] = val
+                    elif "away" in mname or "team 2" in mname:
+                        extracted[f"{prefix}MG Ospite {rng}"] = val
+                    else:
+                        extracted[f"{prefix}MG {rng}"] = val
+
+            # Segna Squadra Casa (Over/Under 0.5 Team 1)
+            if ("home team" in mname or "team 1" in mname) and ("over under" in mname or "over/under" in mname or "total" in mname):
                 if "0.5" in oname or "0.5" in ohcap:
                     if "over" in oname: extracted[f"{prefix}SEGNA_H_SI"] = val
                     elif "under" in oname: extracted[f"{prefix}SEGNA_H_NO"] = val
+
+            # Segna Squadra Trasferta (Over/Under 0.5 Team 2)
             elif ("away team" in mname or "team 2" in mname) and ("over under" in mname or "over/under" in mname or "total" in mname):
                 if "0.5" in oname or "0.5" in ohcap:
                     if "over" in oname: extracted[f"{prefix}SEGNA_A_SI"] = val
                     elif "under" in oname: extracted[f"{prefix}SEGNA_A_NO"] = val
 
+            # Over / Under Partita
             elif ("over under" in mname or "over/under" in mname or mname.startswith("total goals")) and "team" not in mname:
                 combo_text = f"{oname} {ohcap}"
                 for line in ["0.5", "1.5", "2.5", "3.5"]:
@@ -748,7 +785,7 @@ def render_excel_table(markets_dict, keys_labels, b365_odds, b365_prefix="", tol
     st.markdown(table_html, unsafe_allow_html=True)
 
 # ==============================================================================
-# 6. INTERFACCIA UTENTE (100% RENDIMENTO SOLO CASA vs SOLO TRASFERTA)
+# 6. INTERFACCIA UTENTE (100% CASA vs TRASFERTA + ORA ITALIANA + MULTIGOL)
 # ==============================================================================
 st.title("⚽ Calcolatore Quote Teoriche (Poisson v6) — Casa vs Trasferta Reali")
 
@@ -757,10 +794,10 @@ with st.sidebar:
     default_key = st.secrets.get("ODDSPAPI_KEY", "") if hasattr(st, "secrets") else ""
     api_key = st.text_input("Chiave API OddsPapi", value=default_key, type="password")
 
-    sel_date = st.date_input("📅 Data Palinsesto", value=datetime.now(timezone.utc).date())
+    sel_date = st.date_input("📅 Data Palinsesto (Ora Italiana)", value=datetime.now(ITALY_TZ).date())
     date_str = sel_date.strftime("%Y%m%d")
 
-    slate = get_daily_global_slate_v10(date_str)
+    slate = get_daily_global_slate_v11(date_str)
     if slate:
         selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
@@ -826,23 +863,19 @@ else:
     st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — Solo Rendimento Casa vs Trasferta")
 
     def resolve_ha_record(team_name, team_id):
-        # 1. CSV Reale Football-Data (ha già lo split Casa / Trasferta + 1°/2° Tempo)
         if fd_ha_table:
             m = match_team_name(team_name, fd_ha_table.keys())
             if m:
                 return fd_ha_table[m]
-        # 2. Classifica Reale ESPN con split specifico Casa/Trasferta
         if team_id and team_id in espn_ha_by_id:
             return espn_ha_by_id[team_id]
         if espn_ha_by_name:
             m = match_team_name(team_name, espn_ha_by_name.keys())
             if m:
                 return espn_ha_by_name[m]
-        # 3. Match reali giocati dalla squadra su ESPN filtrati Casa/Trasferta
         sched = get_espn_team_home_away_stats(slug, team_id)
         if sched:
             return sched
-        # 4. Match reali della stagione su TheSportsDB filtrati Casa/Trasferta
         if tsdb_ha_table:
             m = match_team_name(team_name, tsdb_ha_table.keys())
             if m:
@@ -857,12 +890,12 @@ else:
 
         matched_b365_odds = {}
         if bet365_fixtures:
-            target_prefix = f"{sel_date.strftime('%Y-%m-%d')}T{fx['time']}"
             for bfx in bet365_fixtures:
                 st_time = bfx.get("startTime", "")
+                b_date, b_time = utc_to_italy(st_time)
                 p1_name = participants_map.get(bfx.get("participant1Id"), "")
                 p2_name = participants_map.get(bfx.get("participant2Id"), "")
-                same_time = st_time.startswith(target_prefix)
+                same_time = (b_date == sel_date.strftime("%Y-%m-%d") and b_time == fx["time"])
                 same_teams = (
                     (p1_name and match_team_name(h_name, [p1_name])) or
                     (p2_name and match_team_name(a_name, [p2_name]))
@@ -875,7 +908,6 @@ else:
             st.warning(f"⚠️ **{h_name} vs {a_name}**: statistiche Casa/Trasferta non disponibili per questo torneo.")
             continue
 
-        # Estrae ESCLUSIVAMENTE le partite in Casa per la squadra di casa e Trasferta per l'ospite
         h_home = h_rec["home"]
         a_away = a_rec["away"]
 
@@ -886,13 +918,9 @@ else:
         h_gp, h_gf, h_ga = h_home["gp"], h_home["gf"], h_home["ga"]
         a_gp, a_gf, a_ga = a_away["gp"], a_away["gf"], a_away["ga"]
 
-        # Formula ESATTA del tuo Excel v6 applicata ai dati Casa vs Trasferta:
-        # Lambda Casa = ((GF Casa / G Casa) + (GS Trasf / G Trasf)) / 2
-        # Lambda Trasf = ((GF Trasf / G Trasf) + (GS Casa / G Casa)) / 2
         lam_h_ft = ((h_gf / h_gp) + (a_ga / a_gp)) / 2.0
         lam_a_ft = ((a_gf / a_gp) + (h_ga / h_gp)) / 2.0
 
-        # 1° Tempo e 2° Tempo (reali dal CSV se presenti, altrimenti 44% / 56%)
         if h_home.get("gf_ht") is not None and a_away.get("gf_ht") is not None:
             lam_h_ht = ((h_home["gf_ht"] / h_gp) + (a_away["ga_ht"] / a_gp)) / 2.0
             lam_a_ht = ((a_away["gf_ht"] / a_gp) + (h_home["ga_ht"] / h_gp)) / 2.0
@@ -912,7 +940,8 @@ else:
                 ("1", "1"), ("X", "X"), ("2", "2"),
                 ("O1.5", "Over 1.5"), ("U1.5", "Under 1.5"),
                 ("O2.5", "Over 2.5"), ("U2.5", "Under 2.5"),
-                ("GG", "Goal"), ("NG", "No Goal")
+                ("GG", "Goal"), ("NG", "No Goal"),
+                ("MG 1-2", "MG 1-2"), ("MG 1-3", "MG 1-3"), ("MG 2-4", "MG 2-4")
             ]
             for k, lbl in check_keys:
                 b_q = matched_b365_odds.get(k)
@@ -928,7 +957,7 @@ else:
         shown_count += 1
         badge_hdr = f" | ✅ {len(aligned_list)} mercati in linea/+EV" if aligned_list else (" | 🟢 Bet365 Attivo" if matched_b365_odds else "")
 
-        with st.expander(f"🕒 {fx['time']} UTC | **{h_name} vs {a_name}** — Lambda: {m_ft['lam_h']} vs {m_ft['lam_a']}{badge_hdr}", expanded=True):
+        with st.expander(f"🕒 {fx['time']} | **{h_name} vs {a_name}** — Lambda: {m_ft['lam_h']} vs {m_ft['lam_a']}{badge_hdr}", expanded=True):
             st.markdown(
                 f'<div class="stats-pill">'
                 f'📊 <strong>Dati Reali Estratti ({h_rec["source"]}):</strong><br>'
