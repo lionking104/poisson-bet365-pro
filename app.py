@@ -79,6 +79,15 @@ st.markdown("""<style>
     border-radius: 12px;
     font-size: 12px;
 }
+.stats-pill {
+    background-color: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    font-size: 14px;
+    color: #0f172a;
+}
 </style>""", unsafe_allow_html=True)
 
 # ==============================================================================
@@ -129,11 +138,31 @@ def normalize_espn_slug(raw_slug):
     clean = re.sub(r"^\d{4}-\d{2}-", "", raw_slug.lower()).strip()
     return SLUG_ALIASES.get(clean, clean)
 
+def clean_team_str(name):
+    s = name.lower().strip()
+    s = re.sub(r"\b(fc|cf|sc|ac|as|afc|ssc|us|cd|ud|rcd|ca|cs|fk|sk|bk|if|ik|sv|vfl|vfb|tsg|fsv)\b", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+def match_team_name(target, pool):
+    if not pool:
+        return None
+    if target in pool:
+        return target
+    lower_map = {p.lower(): p for p in pool}
+    if target.lower() in lower_map:
+        return lower_map[target.lower()]
+    clean_map = {clean_team_str(p): p for p in pool}
+    ct = clean_team_str(target)
+    if ct in clean_map:
+        return clean_map[ct]
+    matches = difflib.get_close_matches(ct, list(clean_map.keys()), n=1, cutoff=0.45)
+    return clean_map[matches[0]] if matches else None
+
 # ==============================================================================
-# 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (0 CREDITI API)
+# 2. PALINSESTO MONDIALE ODIERNO AUTOMATICO (CON TEAM ID ESPN)
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_daily_global_slate_v7(date_str):
+def get_daily_global_slate_v8(date_str):
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={date_str}&limit=500"
     leagues_map = {}
     try:
@@ -174,48 +203,97 @@ def get_daily_global_slate_v7(date_str):
             norm_slug = normalize_espn_slug(slug) or slug
             label = f"{league_name} ({norm_slug})" if norm_slug and norm_slug != "unknown" else league_name
 
-            home = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "home")
-            away = next(c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "away")
-            kickoff = ev["date"][11:16]
+            h_comp = next(c for c in comp["competitors"] if c["homeAway"] == "home")
+            a_comp = next(c for c in comp["competitors"] if c["homeAway"] == "away")
 
             if label not in leagues_map:
                 leagues_map[label] = {"slug": norm_slug, "league_name": league_name, "matches": []}
             leagues_map[label]["matches"].append({
-                "time": kickoff,
-                "home": home,
-                "away": away
+                "time": ev["date"][11:16],
+                "home": h_comp["team"]["displayName"],
+                "home_id": str(h_comp["team"].get("id", "")),
+                "away": a_comp["team"]["displayName"],
+                "away_id": str(a_comp["team"].get("id", ""))
             })
     except Exception:
         pass
     return dict(sorted(leagues_map.items()))
 
 # ==============================================================================
-# 3. DATI CLASSIFICA GREZZI (G, GF, GS) DA ESPN & FOOTBALL-DATA
+# 3. ESTRAZIONE AUTOMATICA G, GF, GS (ESPN STANDINGS + TEAM SCHEDULE + CSV)
 # ==============================================================================
-@st.cache_data(ttl=21600, show_spinner=False)
-def get_espn_raw_table(espn_slug):
-    """Restituisce Partite Giocate (G), Gol Fatti (GF) e Gol Subiti (GS) reali dalla classifica ESPN."""
-    standings = {}
-    if not espn_slug or espn_slug == "unknown":
-        return standings
-    try:
-        r = requests.get(f"https://site.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings", timeout=10).json()
-        for child in r.get("children", []):
-            for entry in child.get("standings", {}).get("entries", []):
-                name = entry["team"]["displayName"]
+def _parse_espn_standings_node(node, by_id, by_name):
+    if isinstance(node, dict):
+        if "entries" in node and isinstance(node["entries"], list):
+            for entry in node["entries"]:
+                team = entry.get("team", {})
+                tid = str(team.get("id", ""))
+                tname = team.get("displayName", "")
                 s = {st_item["name"]: st_item["value"] for st_item in entry.get("stats", [])}
                 gp = int(s.get("gamesPlayed", 0))
                 gf = int(s.get("pointsFor", 0))
                 ga = int(s.get("pointsAgainst", 0))
                 if gp > 0:
-                    standings[name] = {"gp": gp, "gf": gf, "ga": ga}
+                    rec = {"gp": gp, "gf": gf, "ga": ga, "source": "Classifica Reale"}
+                    if tid:
+                        by_id[tid] = rec
+                    if tname:
+                        by_name[tname] = rec
+        for v in node.values():
+            _parse_espn_standings_node(v, by_id, by_name)
+    elif isinstance(node, list):
+        for item in node:
+            _parse_espn_standings_node(item, by_id, by_name)
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_espn_league_stats_auto(espn_slug):
+    by_id, by_name = {}, {}
+    if not espn_slug or espn_slug == "unknown":
+        return by_id, by_name
+    for endpoint in [
+        f"https://site.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings",
+        f"https://site.web.api.espn.com/apis/v2/sports/soccer/{espn_slug}/standings"
+    ]:
+        try:
+            r = requests.get(endpoint, timeout=10).json()
+            _parse_espn_standings_node(r, by_id, by_name)
+            if by_id or by_name:
+                return by_id, by_name
+        except Exception:
+            continue
+    return by_id, by_name
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_espn_team_recent_stats(espn_slug, team_id):
+    """Fallback automatico: calcola G, GF, GS reali direttamente dalle partite giocate dalla squadra."""
+    if not espn_slug or not team_id:
+        return None
+    try:
+        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{espn_slug}/teams/{team_id}/schedule"
+        r = requests.get(url, timeout=10).json()
+        gp, gf, ga = 0, 0, 0
+        for ev in r.get("events", []):
+            comp = ev.get("competitions", [{}])[0]
+            state = comp.get("status", {}).get("type", {}).get("state", "")
+            if state == "post":
+                for c in comp.get("competitors", []):
+                    score_val = c.get("score", {}).get("value") if isinstance(c.get("score"), dict) else c.get("score")
+                    if score_val is None:
+                        continue
+                    goals = int(float(score_val))
+                    if str(c.get("team", {}).get("id", "")) == str(team_id):
+                        gf += goals
+                        gp += 1
+                    else:
+                        ga += goals
+        if gp > 0:
+            return {"gp": gp, "gf": gf, "ga": ga, "source": "Storico Match Giocati"}
     except Exception:
         pass
-    return standings
+    return None
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_fd_raw_table(fd_code):
-    """Restituisce G, GF, GS totali (e 1°/2° tempo) dal CSV reale Football-Data."""
     if not fd_code:
         return {}
     for season in ["2627", "2526"]:
@@ -225,11 +303,6 @@ def get_fd_raw_table(fd_code):
             if {"HomeTeam", "AwayTeam", "FTHG", "FTAG"}.issubset(df.columns):
                 df = df.dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
                 if len(df) >= 10:
-                    has_ht = {"HTHG", "HTAG"}.issubset(df.columns)
-                    if has_ht:
-                        df = df.dropna(subset=["HTHG", "HTAG"])
-                        df["2HG"] = df["FTHG"] - df["HTHG"]
-                        df["2AG"] = df["FTAG"] - df["HTAG"]
                     out = {}
                     teams = set(df["HomeTeam"]).union(set(df["AwayTeam"]))
                     for t in teams:
@@ -241,10 +314,7 @@ def get_fd_raw_table(fd_code):
                                 "gp": gp,
                                 "gf": int(h["FTHG"].sum() + a["FTAG"].sum()),
                                 "ga": int(h["FTAG"].sum() + a["FTHG"].sum()),
-                                "gf_ht": int(h["HTHG"].sum() + a["HTAG"].sum()) if has_ht else None,
-                                "ga_ht": int(h["HTAG"].sum() + a["HTHG"].sum()) if has_ht else None,
-                                "gf_2h": int(h["2HG"].sum() + a["2AG"].sum()) if has_ht else None,
-                                "ga_2h": int(h["2AG"].sum() + a["2HG"].sum()) if has_ht else None,
+                                "source": "Archivio CSV Reale"
                             }
                     return out
         except Exception:
@@ -408,21 +478,18 @@ def extract_bet365_fixture_odds(fixture_obj, markets_meta):
 # 5. MOTORE POISSON IDENTICO AL CENTESIMO AL FILE EXCEL v6 (MATRICE 0-5 GOL)
 # ==============================================================================
 def calc_excel_v6_poisson(lam_h, lam_a):
-    """Replica al centesimo la matrice 0-5 gol e tutte le formule del foglio 'Quote Teoriche (Poisson)'."""
     p_h = [poisson.pmf(i, lam_h) for i in range(6)]
     p_a = [poisson.pmf(j, lam_a) for j in range(6)]
     mat = np.outer(p_h, p_a)
-    h21 = float(np.sum(mat))  # Copertura Modello (H21)
+    h21 = float(np.sum(mat))
     if h21 <= 0:
         h21 = 1.0
 
-    # 1X2
     p1 = (mat[1,0] + mat[2,0]+mat[2,1] + mat[3,0]+mat[3,1]+mat[3,2] +
           mat[4,0]+mat[4,1]+mat[4,2]+mat[4,3] + mat[5,0]+mat[5,1]+mat[5,2]+mat[5,3]+mat[5,4]) / h21
     px = (mat[0,0] + mat[1,1] + mat[2,2] + mat[3,3] + mat[4,4] + mat[5,5]) / h21
     p2 = (sum(mat[0, 1:6]) + sum(mat[1, 2:6]) + sum(mat[2, 3:6]) + sum(mat[3, 4:6]) + mat[4, 5]) / h21
 
-    # Under / Over
     u05 = mat[0, 0] / h21
     o05 = 1.0 - u05
     u15 = (mat[0,0] + mat[0,1] + mat[1,0]) / h21
@@ -432,11 +499,9 @@ def calc_excel_v6_poisson(lam_h, lam_a):
     u35 = (sum(mat[0, 0:4]) + sum(mat[1, 0:3]) + sum(mat[2, 0:2]) + mat[3, 0]) / h21
     o35 = 1.0 - u35
 
-    # Entrambe Segnano (Goal / No Goal)
     p_gg = float(np.sum(mat[1:6, 1:6])) / h21
     p_ng = 1.0 - p_gg
 
-    # Segna Squadra Casa / Trasferta
     row_sums = [float(np.sum(mat[i, :])) for i in range(6)]
     col_sums = [float(np.sum(mat[:, j])) for j in range(6)]
     p_segna_h_si = sum(row_sums[1:6]) / h21
@@ -444,7 +509,6 @@ def calc_excel_v6_poisson(lam_h, lam_a):
     p_segna_a_si = sum(col_sums[1:6]) / h21
     p_segna_a_no = col_sums[0] / h21
 
-    # Multigol Partita
     mg_1_2 = (mat[0,1] + mat[0,2] + mat[1,0] + mat[1,1] + mat[2,0]) / h21
     mg_1_3 = (sum(mat[0,1:4]) + sum(mat[1,0:3]) + sum(mat[2,0:2]) + mat[3,0]) / h21
     mg_1_4 = (sum(mat[0,1:5]) + sum(mat[1,0:4]) + sum(mat[2,0:3]) + sum(mat[3,0:2]) + mat[4,0]) / h21
@@ -453,7 +517,6 @@ def calc_excel_v6_poisson(lam_h, lam_a):
     mg_2_5 = (sum(mat[0,2:6]) + sum(mat[1,1:5]) + sum(mat[2,0:4]) + sum(mat[3,0:3]) + sum(mat[4,0:2]) + mat[5,0]) / h21
     mg_3_5 = (sum(mat[0,3:6]) + sum(mat[1,2:5]) + sum(mat[2,1:4]) + sum(mat[3,0:3]) + sum(mat[4,0:2]) + mat[5,0]) / h21
 
-    # Multigol Casa & Trasferta
     mg_h_1_2 = (row_sums[1] + row_sums[2]) / h21
     mg_h_1_3 = (row_sums[1] + row_sums[2] + row_sums[3]) / h21
     mg_h_2_3 = (row_sums[2] + row_sums[3]) / h21
@@ -464,7 +527,6 @@ def calc_excel_v6_poisson(lam_h, lam_a):
     mg_a_2_3 = (col_sums[2] + col_sums[3]) / h21
     mg_a_2_4 = (col_sums[2] + col_sums[3] + col_sums[4]) / h21
 
-    # Combo U/O 2.5 + BTTS (C55:C58)
     p_o25_gg = (float(np.sum(mat[1:6, 1:6])) - mat[1, 1]) / h21
     p_o25_ng = (sum(mat[0, 3:6]) + sum(mat[3:6, 0])) / h21
     p_u25_gg = mat[1, 1] / h21
@@ -497,19 +559,7 @@ def calc_excel_v6_poisson(lam_h, lam_a):
         "U2.5+GG": pack(p_u25_gg), "U2.5+NG": pack(p_u25_ng),
     }
 
-def match_team_name(target, pool):
-    if not pool:
-        return None
-    if target in pool:
-        return target
-    lower_map = {p.lower(): p for p in pool}
-    if target.lower() in lower_map:
-        return lower_map[target.lower()]
-    matches = difflib.get_close_matches(target.lower(), list(lower_map.keys()), n=1, cutoff=0.45)
-    return lower_map[matches[0]] if matches else None
-
 def render_excel_table(markets_dict, keys_labels, b365_odds, b365_prefix="", tol_pct=5.0):
-    """Replica le colonne del foglio Excel: Mercato | Prob. Reale (%) | Quota Teorica (Fair) | Quota Bookmaker | Margine/Valore (%) | Lettura."""
     rows_html = []
     for key, label in keys_labels:
         prob_pct, fair_q = markets_dict[key]
@@ -517,7 +567,7 @@ def render_excel_table(markets_dict, keys_labels, b365_odds, b365_prefix="", tol
         b365_q = b365_odds.get(f"{b365_prefix}{key}") if b365_odds else None
 
         if b365_q:
-            ev = (prob_dec * b365_q) - 1.0  # Formula G25 Excel: =(C25*E25)-1
+            ev = (prob_dec * b365_q) - 1.0
             ev_pct = round(ev * 100.0, 1)
             b365_str = f"<strong>{b365_q:.2f}</strong>"
             ev_str = f"{ev_pct:+.1f}%"
@@ -557,9 +607,9 @@ def render_excel_table(markets_dict, keys_labels, b365_odds, b365_prefix="", tol
     st.markdown(table_html, unsafe_allow_html=True)
 
 # ==============================================================================
-# 6. INTERFACCIA UTENTE (IDENTICA AL FILE EXCEL v6 + PALINSESTO & BET365)
+# 6. INTERFACCIA UTENTE (100% AUTOMATICA + BET365 + FILTRO ALLINEAMENTO)
 # ==============================================================================
-st.title("⚽ Calcolatore Quote Teoriche (Poisson v6) — Scanner & Bet365")
+st.title("⚽ Calcolatore Quote Teoriche (Poisson v6) — Automatico & Bet365")
 
 with st.sidebar:
     st.header("⚙️ Impostazioni & Palinsesto")
@@ -569,7 +619,7 @@ with st.sidebar:
     sel_date = st.date_input("📅 Data Palinsesto", value=datetime.now(timezone.utc).date())
     date_str = sel_date.strftime("%Y%m%d")
 
-    slate = get_daily_global_slate_v7(date_str)
+    slate = get_daily_global_slate_v8(date_str)
     if slate:
         selected_league = st.selectbox(f"Campionati in programma ({len(slate)})", list(slate.keys()))
     else:
@@ -610,7 +660,7 @@ else:
     fixtures = league_data["matches"]
     fd_code = ESPN_TO_FD.get(slug)
 
-    espn_table = get_espn_raw_table(slug)
+    espn_by_id, espn_by_name = get_espn_league_stats_auto(slug)
     fd_table = get_fd_raw_table(fd_code)
 
     bet365_fixtures = []
@@ -631,12 +681,33 @@ else:
         elif fetch_b365:
             st.sidebar.error("Inserisci prima la Chiave API OddsPapi!")
 
-    fonte_label = "✅ Classifica Reale ESPN (G, GF, GS)" if espn_table else ("✅ Statistiche Reali CSV (G, GF, GS)" if fd_table else "✏️ Inserisci i 6 Dati Grezzi dalla Classifica (G, GF, GS)")
-    st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — {fonte_label}")
+    st.subheader(f"🏆 {selected_league} ({len(fixtures)} partite) — Estrazione Automatica Dati Reali")
+
+    def resolve_team_stats(team_name, team_id):
+        # 1. Prova per ID esatto nella classifica ESPN
+        if team_id and team_id in espn_by_id:
+            return espn_by_id[team_id]
+        # 2. Prova per nome normalizzato nella classifica ESPN
+        if espn_by_name:
+            m = match_team_name(team_name, espn_by_name.keys())
+            if m:
+                return espn_by_name[m]
+        # 3. Prova nell'archivio CSV Football-Data
+        if fd_table:
+            m = match_team_name(team_name, fd_table.keys())
+            if m:
+                return fd_table[m]
+        # 4. Calcola automaticamente dai risultati reali già giocati dalla squadra su ESPN
+        sched = get_espn_team_recent_stats(slug, team_id)
+        if sched:
+            return sched
+        return None
 
     shown_count = 0
-    for idx, fx in enumerate(fixtures):
+    for fx in fixtures:
         h_name, a_name = fx["home"], fx["away"]
+        h_stats = resolve_team_stats(h_name, fx.get("home_id"))
+        a_stats = resolve_team_stats(a_name, fx.get("away_id"))
 
         matched_b365_odds = {}
         if bet365_fixtures:
@@ -654,30 +725,23 @@ else:
                     matched_b365_odds = extract_bet365_fixture_odds(bfx, markets_meta)
                     break
 
-        # Cerca G, GF, GS reali (prima su ESPN, poi su Football-Data)
-        def_h_gp, def_h_gf, def_h_ga = 5, 7, 7
-        def_a_gp, def_a_gf, def_a_ga = 5, 7, 7
-        found_stats = False
+        if not h_stats or not a_stats:
+            st.warning(f"⚠️ **{h_name} vs {a_name}**: statistiche stagionali non ancora pubblicate dalle fonti ufficiali per questo torneo.")
+            continue
 
-        if espn_table:
-            mh = match_team_name(h_name, espn_table.keys())
-            ma = match_team_name(a_name, espn_table.keys())
-            if mh and ma:
-                def_h_gp, def_h_gf, def_h_ga = espn_table[mh]["gp"], espn_table[mh]["gf"], espn_table[mh]["ga"]
-                def_a_gp, def_a_gf, def_a_ga = espn_table[ma]["gp"], espn_table[ma]["gf"], espn_table[ma]["ga"]
-                found_stats = True
-        if not found_stats and fd_table:
-            mh = match_team_name(h_name, fd_table.keys())
-            ma = match_team_name(a_name, fd_table.keys())
-            if mh and ma:
-                def_h_gp, def_h_gf, def_h_ga = fd_table[mh]["gp"], fd_table[mh]["gf"], fd_table[mh]["ga"]
-                def_a_gp, def_a_gf, def_a_ga = fd_table[ma]["gp"], fd_table[ma]["gf"], fd_table[ma]["ga"]
-                found_stats = True
+        h_gp, h_gf, h_ga = h_stats["gp"], h_stats["gf"], h_stats["ga"]
+        a_gp, a_gf, a_ga = a_stats["gp"], a_stats["gf"], a_stats["ga"]
 
-        # Calcolo anteprima per filtro
-        lam_h_pre = ((def_h_gf / max(def_h_gp, 1)) + (def_a_ga / max(def_a_gp, 1))) / 2.0
-        lam_a_pre = ((def_a_gf / max(def_a_gp, 1)) + (def_h_ga / max(def_h_gp, 1))) / 2.0
-        m_pre = calc_excel_v6_poisson(lam_h_pre, lam_a_pre)
+        # Formula ESATTA del tuo Excel v6: ((GF Casa/G) + (GS Trasf/G)) / 2
+        lam_h_ft = ((h_gf / h_gp) + (a_ga / a_gp)) / 2.0
+        lam_a_ft = ((a_gf / a_gp) + (h_ga / h_gp)) / 2.0
+
+        lam_h_ht, lam_a_ht = lam_h_ft * 0.44, lam_a_ft * 0.44
+        lam_h_2h, lam_a_2h = lam_h_ft * 0.56, lam_a_ft * 0.56
+
+        m_ft = calc_excel_v6_poisson(lam_h_ft, lam_a_ft)
+        m_ht = calc_excel_v6_poisson(lam_h_ht, lam_a_ht)
+        m_2h = calc_excel_v6_poisson(lam_h_2h, lam_a_2h)
 
         aligned_list = []
         if matched_b365_odds:
@@ -690,7 +754,7 @@ else:
             for k, lbl in check_keys:
                 b_q = matched_b365_odds.get(k)
                 if b_q:
-                    prob_pct, fair_q = m_pre[k]
+                    prob_pct, fair_q = m_ft[k]
                     ev = ((prob_pct / 100.0) * b_q) - 1.0
                     if ev >= -(tol_pct / 100.0):
                         aligned_list.append(f"{lbl} (Fair {fair_q:.2f} vs B365 {b_q:.2f})")
@@ -701,39 +765,18 @@ else:
         shown_count += 1
         badge_hdr = f" | ✅ {len(aligned_list)} mercati in linea/+EV" if aligned_list else (" | 🟢 Bet365 Attivo" if matched_b365_odds else "")
 
-        with st.expander(f"🕒 {fx['time']} UTC | **{h_name} vs {a_name}** — Lambda: {round(lam_h_pre, 3)} vs {round(lam_a_pre, 3)}{badge_hdr}", expanded=True):
-            # SEZIONE 1 IDENTICA AL FOGLIO EXCEL: CELLE MODIFICABILI (G, GF, GS)
-            st.markdown("##### 1. Dati Grezzi dalla Classifica (Modificabili come nelle celle azzurre del tuo Excel)")
-            c1, c2, c3, c4 = st.columns([2.2, 1, 1, 1])
-            c1.markdown(f"**🏠 {h_name}**")
-            h_gp = c2.number_input("Partite Giocate (G)", 1, 100, int(def_h_gp), 1, key=f"hgp_{idx}")
-            h_gf = c3.number_input("Gol Fatti (GF)", 0, 300, int(def_h_gf), 1, key=f"hgf_{idx}")
-            h_ga = c4.number_input("Gol Subiti (GS)", 0, 300, int(def_h_ga), 1, key=f"hga_{idx}")
-
-            c1b, c2b, c3b, c4b = st.columns([2.2, 1, 1, 1])
-            c1b.markdown(f"**✈️ {a_name}**")
-            a_gp = c2b.number_input("Partite Giocate (G)", 1, 100, int(def_a_gp), 1, key=f"agp_{idx}")
-            a_gf = c3b.number_input("Gol Fatti (GF)", 0, 300, int(def_a_gf), 1, key=f"agf_{idx}")
-            a_ga = c4b.number_input("Gol Subiti (GS)", 0, 300, int(def_a_ga), 1, key=f"aga_{idx}")
-
-            # Formula ESATTA delle celle D9 e D10 del tuo Excel:
-            # D9 = ((C6/B6)+(D7/B7))/2   |   D10 = ((C7/B7)+(D6/B6))/2
-            lam_h_ft = ((h_gf / h_gp) + (a_ga / a_gp)) / 2.0
-            lam_a_ft = ((a_gf / a_gp) + (h_ga / h_gp)) / 2.0
-
-            # 1° Tempo (44%) e 2° Tempo (56%)
-            lam_h_ht, lam_a_ht = lam_h_ft * 0.44, lam_a_ft * 0.44
-            lam_h_2h, lam_a_2h = lam_h_ft * 0.56, lam_a_ft * 0.56
-
-            m_ft = calc_excel_v6_poisson(lam_h_ft, lam_a_ft)
-            m_ht = calc_excel_v6_poisson(lam_h_ht, lam_a_ht)
-            m_2h = calc_excel_v6_poisson(lam_h_2h, lam_a_2h)
-
-            st.caption(
-                f"📐 **Media Casa:** {h_gf/h_gp:.2f} GF / {h_ga/h_gp:.2f} GS  •  "
-                f"**Media Trasferta:** {a_gf/a_gp:.2f} GF / {a_ga/a_gp:.2f} GS  •  "
-                f"**Lambda Casa:** `{m_ft['lam_h']}`  •  **Lambda Trasf.:** `{m_ft['lam_a']}`  •  "
-                f"**Lambda Totale:** `{m_ft['lam_tot']}`  •  **Copertura Modello (0-5 gol):** `{m_ft['cov']}%`"
+        with st.expander(f"🕒 {fx['time']} UTC | **{h_name} vs {a_name}** — Lambda: {m_ft['lam_h']} vs {m_ft['lam_a']}{badge_hdr}", expanded=True):
+            st.markdown(
+                f'<div class="stats-pill">'
+                f'📊 <strong>Dati Estratti in Automatico ({h_stats["source"]}):</strong><br>'
+                f'🏠 <strong>{h_name}:</strong> {h_gp} G • {h_gf} GF ({h_gf/h_gp:.2f}/p) • {h_ga} GS ({h_ga/h_gp:.2f}/p)<br>'
+                f'✈️ <strong>{a_name}:</strong> {a_gp} G • {a_gf} GF ({a_gf/a_gp:.2f}/p) • {a_ga} GS ({a_ga/a_gp:.2f}/p)<br>'
+                f'📐 <strong>Lambda Casa:</strong> <code>{m_ft["lam_h"]}</code> • '
+                f'<strong>Lambda Trasferta:</strong> <code>{m_ft["lam_a"]}</code> • '
+                f'<strong>Lambda Totale:</strong> <code>{m_ft["lam_tot"]}</code> • '
+                f'<strong>Copertura Modello (0-5 gol):</strong> <code>{m_ft["cov"]}%</code>'
+                f'</div>',
+                unsafe_allow_html=True
             )
 
             if aligned_list:
